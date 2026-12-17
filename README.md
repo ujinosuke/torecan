@@ -152,8 +152,8 @@ ToreCan は、金融・投資系のプログラム集です。
 ## セットアップ
 
 ```bash
-git clone https://github.com/ujinosuke/finagun.git
-cd finagun
+git clone https://github.com/ujinosuke/torecan.git
+cd torecan
 pip install -r requirements.txt
 ```
 
@@ -205,13 +205,13 @@ Claude Desktop は `claude_desktop_config.json`、Claude Code はプロジェク
   "mcpServers": {
     "torecan": {
       "command": "python",
-      "args": ["C:/work/finagun/core_mcp_server.py"]
+      "args": ["C:/work/torecan/core_mcp_server.py"]
     }
   }
 }
 ```
 
-Claude Code ではコマンドでも登録できます: `claude mcp add torecan -- python C:/work/finagun/core_mcp_server.py`
+Claude Code ではコマンドでも登録できます: `claude mcp add torecan -- python C:/work/torecan/core_mcp_server.py`
 
 MCP サーバーはウォッチリストに書き込みません。スクリーニング結果などをウォッチリストに入れたいときは、AI に「結果を CSV にして」と頼み、できたファイルをウォッチリストの画面からインポートします(足すだけで、既存のグループ・銘柄は消えません)。CSV の形はサーバーの説明文で AI に伝えてあります。1 行目が見出しで、列は「グループ,コード,銘柄名」(銘柄名は省略可)です。コードは ToreCan のキーの形(7203・U_AAPL・F_USDJPY・^GSPC など)、文字コードは UTF-8(BOM 付き)です。
 
