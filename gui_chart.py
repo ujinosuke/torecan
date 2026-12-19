@@ -16,7 +16,8 @@ stock_database フォルダの日足データ(core_gather.py で取得)を読み
                     上下キーで選んで Enter、候補をダブルクリック、または「表示」ボタンで表示する。
                     全角・半角、大文字・小文字、ひらがな・カタカナは区別しない。
                     候補にない銘柄(上場廃止など)も、コードを入力して Enter で表示できる
-    足の変更        日足 / 週足 / 月足 ボタン
+    足の変更        日足 / 週足 / 月足 ボタン。月足は、日足が始まる月(2016 年 1 月)より前を、保存した 20 年分の
+                    月足(core_monthly.py。monthly_database)で補う(200 本移動平均線を出すため)
     ボリンジャー    「ボリンジャー」のチェックで、ボリンジャーバンド(20 本・±2σ)を重ねる
     下段の表示      「出来高」「オシレーター」「コンディション」のチェックで表示・非表示。
                     オシレーターとコンディションは、右の欄で種類を選ぶ
@@ -69,6 +70,7 @@ from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from gui_theme import ACCENT, apply_theme
 from core_gather import csv_path_for, load_saved, resolve_code
+from core_monthly import load_monthly, monthly_bars
 from core_markets import display_code, format_change, has_volume, is_commodity, is_crypto, is_fx, is_rate, price_digits
 from core_chartstore import chart_mtime, delete_chart, load_chart, save_chart
 from core_settings import app_title, load_settings, market_colors, update_settings
@@ -256,6 +258,8 @@ class ChartFrame(ttk.Frame):
         self.names = load_stock_names()
         self.code = None
         self.daily = None   # 日足データ
+        # 保存した月足(core_monthly。20 年分)。月足の表示で、日足が始まる月より前の足を足すのに使う。なければ None
+        self.monthly = None
         self.bars = None    # 表示中の足(日足・週足・月足のいずれか)
         # 図形は {"type": 種類, "points": [(日付, 価格), ...], "color": 色} の形で、銘柄ごとに保持する
         self.drawings_by_code = {}
@@ -507,6 +511,7 @@ class ChartFrame(ttk.Frame):
             return
         self.code = code
         self.daily = daily.dropna()
+        self.monthly = load_monthly(code)  # 月足の CSV がない・読めない銘柄は None(日足だけで表示する)
         self.name_var.set(f"{display_code(code)} {self.names.get(code, '')}".strip())
         if self.persist:
             self._load_chart(code)  # 銘柄の表示と図形(ファイルがなければ既定の表示・図形なし)
@@ -529,20 +534,29 @@ class ChartFrame(ttk.Frame):
             width = hi - lo
         self.code = code
         self.daily = daily
+        self.monthly = None  # 渡された日足だけで表示する(途中までのデータを見せるプログラムのため)
         self.name_var.set(f"{display_code(code)} {self.names.get(code, '')}".strip())
         self.drawings = self.drawings_by_code.setdefault(code, [])
         self.pending = self.preview = self.drag = None
-        self.bars = resample(self.daily, TIMEFRAMES[self.timeframe_var.get()][0])
+        self.bars = self._make_bars()
         self._draw_all()
         right = len(self.bars) + RIGHT_MARGIN
         self._set_view(right - (width or INITIAL_BARS), right)
+
+    def _make_bars(self) -> pd.DataFrame:
+        """選択中の足を日足から作る。月足は、保存した 20 年分の月足で、日足より前の期間を補う(core_monthly)。"""
+        rule = TIMEFRAMES[self.timeframe_var.get()][0]
+        bars = resample(self.daily, rule)
+        if rule == "M" and self.monthly is not None:
+            bars = monthly_bars(self.code, bars, self.monthly)
+        return bars
 
     def _show_bars(self):
         """選択中の足(日足・週足・月足)で描き直し、直近の足が見える位置に合わせる。"""
         if self.daily is None:
             return
         self.pending = self.preview = self.drag = None
-        self.bars = resample(self.daily, TIMEFRAMES[self.timeframe_var.get()][0])
+        self.bars = self._make_bars()
         self._draw_all()
         right = len(self.bars) + RIGHT_MARGIN
         self._set_view(right - INITIAL_BARS, right)

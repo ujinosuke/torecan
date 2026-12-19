@@ -664,6 +664,10 @@ class DataCard:
                     text += ("\nすべての銘柄が取得できませんでした。通信(SSL・プロキシ・アクセス制限)か、"
                              "yfinance が古い可能性があります(pip install -U yfinance curl_cffi)。")
             text += "\n" + fund_summary(result)
+            if result.monthly.saved or result.monthly.failed:  # 月足(20 年分)。取れなくても失敗には数えない
+                text += f"\n月足(20 年分): {len(result.monthly.saved):,} 銘柄を取り直し"
+                if result.monthly.failed:
+                    text += f"、取れなかった {len(result.monthly.failed):,}"
             self.result_var.set("完了: " + text)
         elif kind == "cancelled":
             self.result_var.set("中止しました(取得済みの銘柄は保存されています)。")

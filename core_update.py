@@ -6,6 +6,8 @@
     1. 優先の銘柄の株価      ウォッチリストの全グループの銘柄 + 保有資産の日本株(重複なし。更新の対象にある銘柄だけ)
     2. 優先の銘柄の会社指標  そのうち東証・米国の株式で、未取得・取得から refresh_days 日より古い・失敗した銘柄
     3. 残りの株価            プライム → 残りの東証 → 米国・金利・FX・コモディティ・暗号通貨(渡された順)
+    3'. 月足(20 年分)       取り直しが必要な銘柄だけ(core_monthly.update_monthly。CSV がない・新しい月に入った・
+                             日足を取り直した銘柄)。取れなくてもデータ更新の失敗には数えない(pico_26121902)
     4. 残りの会社指標        東証の株式(ETF・REIT などを除く)と米国の株式(指数を除く)のうち、未取得・古い・
                              失敗した銘柄を、取得日時の古い順に update_limit 銘柄まで(東証・米国あわせて。
                              日時が同じ未取得の銘柄は東証が先。続きは次の更新で)
@@ -54,6 +56,7 @@ from pathlib import Path
 import pandas as pd
 
 import core_fundamentals
+import core_monthly
 from core_asset_value import load_holdings
 from core_fundamentals import FetchResult
 from core_gather import (
@@ -68,6 +71,7 @@ from core_watchlist import load_groups
 PRICE_PRIORITY = "株価(ウォッチリスト・保有)"
 FUND_PRIORITY = "会社指標(ウォッチリスト・保有)"
 PRICE_REST = "株価(残り)"
+MONTHLY = "月足(20 年分)"
 FUND_REST = "会社指標(残り)"
 PRIME_PREFIX = "プライム"  # 銘柄一覧の「市場・商品区分」(プライム(内国株式)・プライム(外国株式))
 
@@ -90,6 +94,7 @@ class UpdateResult:
     fund_rest: FetchResult = field(default_factory=FetchResult)
     fund_planned: tuple[int, int] = (0, 0)                     # 会社指標を取る予定だった銘柄数(優先, 残り)
     fund_remaining: int = 0                                    # 上限を超えて、次の更新に回した銘柄数
+    monthly: core_monthly.MonthlyResult = field(default_factory=core_monthly.MonthlyResult)  # 月足の取り直し
     elapsed: float = 0.0
 
 
@@ -286,6 +291,11 @@ def _run_update(codes: list[str], on_progress: Callable[[str, int, int], None] |
         if on_priority_done is not None:
             on_priority_done()
         prices(PRICE_REST, rest)
+        # 月足(20 年分)。日足を全期間取り直した銘柄(株式分割など)は、月足も取り直す
+        refetched = {c for c, m in result.prices.results.items() if m.startswith("[再取得]")}
+        if on_progress is not None:
+            on_progress(MONTHLY, 0, len(codes))
+        result.monthly = core_monthly.update_monthly(codes, refetched, on_progress=progress(MONTHLY), cancel=cancel)
         if result.fund_priority.stopped:  # アクセス制限・別の画面で取得中なら、残りの会社指標も取らない
             result.fund_rest = FetchResult(stopped=result.fund_priority.stopped)
         else:
@@ -346,6 +356,9 @@ def summarize(stage: str, result: UpdateResult, stale: Callable[[str], bool] = i
         "fund_failed": len(failed_funds),
         "fund_failed_codes": failed_funds[:20],
         "fund_remaining": result.fund_remaining,
+        # 月足(20 年分)。取れなかった銘柄は、データ更新の失敗・終了コードには数えない
+        "monthly_saved": len(result.monthly.saved),
+        "monthly_failed": len(result.monthly.failed),
         "stopped": stopped,
         "elapsed": round(result.elapsed, 1),
     }
@@ -439,6 +452,10 @@ def describe_record(record: dict) -> str:
     text = (f"{head} {'完了' if status == 'ok' else '一部失敗' if status == 'failed' else '会社指標が途中で停止'}"
             f"(株価 {record.get('prices_total', 0):,} 銘柄、会社指標 {record.get('fund_saved', 0):,} 銘柄、"
             f"失敗 {failed:,}、所要 {record.get('elapsed', 0) / 60:.1f} 分)")
+    if record.get("monthly_saved") or record.get("monthly_failed"):
+        text += f"\n  月足(20 年分): {record.get('monthly_saved', 0):,} 銘柄を取り直し"
+        if record.get("monthly_failed"):
+            text += f"、取れなかった {record['monthly_failed']:,}(失敗には数えていません)"
     if record.get("prices_stale"):
         text += f"\n  取得できなかった古い銘柄(上場廃止など){record['prices_stale']:,} は失敗に数えていません"
     if record.get("stopped"):
