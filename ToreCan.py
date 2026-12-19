@@ -325,6 +325,11 @@ class DataCard:
         self.auto_label = ttk.Label(self.detail_frame, textvariable=self.auto_var, style="CardMuted.TLabel",
                                     justify="left", wraplength=340)
         self.auto_label.pack(side="top", anchor="w", pady=(2, 0))
+        # 直近のデータ更新・会社指標全取得の結果の 2 行目から(失敗した銘柄・会社指標・アクセス制限の説明・月足など)。
+        # いつも出すのは 1 行目だけ(result_var。pico_26121903)
+        self.result_detail_var = tk.StringVar()
+        ttk.Label(self.detail_frame, textvariable=self.result_detail_var, style="CardMuted.TLabel", justify="left",
+                  wraplength=340).pack(side="top", anchor="w", pady=(2, 0))
         self.detail_shown = False
         self.detail_button = ttk.Button(header, text="詳細 ▾", command=self.toggle_detail)
         self.detail_button.pack(side="right")
@@ -533,6 +538,13 @@ class DataCard:
         self.update_button.configure(state="disabled")
         self.home.listed_card.fund_button.configure(state="disabled")
         self.cancel_button.configure(state="normal")
+        self.result_detail_var.set("")  # 前回の結果の内訳は消す
+
+    def _set_result(self, text: str) -> None:
+        """結果の文の 1 行目だけをいつも出し、2 行目からは「詳細」に出す(消さない)。"""
+        first, _, rest = text.partition("\n")
+        self.result_detail_var.set(f"前回の更新の内訳:\n{rest}" if rest else "")
+        self.result_var.set(first)
 
     # ---- 会社指標全取得 ----
 
@@ -644,7 +656,7 @@ class DataCard:
             return
         if kind == "fund_done":
             _, result, elapsed = message
-            self.result_var.set(fund_all_summary(result, elapsed))
+            self._set_result(fund_all_summary(result, elapsed))
         elif kind == "done":
             result = message[1]
             gatherer, elapsed = result.prices, result.elapsed
@@ -668,7 +680,7 @@ class DataCard:
                 text += f"\n月足(20 年分): {len(result.monthly.saved):,} 銘柄を取り直し"
                 if result.monthly.failed:
                     text += f"、取れなかった {len(result.monthly.failed):,}"
-            self.result_var.set("完了: " + text)
+            self._set_result("完了: " + text)
         elif kind == "cancelled":
             self.result_var.set("中止しました(取得済みの銘柄は保存されています)。")
         elif kind == "busy":
