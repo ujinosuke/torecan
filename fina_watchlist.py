@@ -42,14 +42,17 @@
     並べ替え        銘柄を選んで「↑」「↓」ボタン
     銘柄の削除      銘柄を選んで「削除」ボタン、または Delete キー(図形は残る)
     右クリック      銘柄のメニュー(上へ・下へ・グループから削除・グループに追加・コードをコピー。gui_menu.py)
-    表示の切り替え  左上の「個別」「グループ」。
+    表示の切り替え  左上の「個別」「一覧」「マルチタイム」(pico_26121904)。
                     個別        右にチャートを 1 銘柄ずつ出す(前からの表示)
-                    グループ    選んだグループの銘柄のミニチャート(core_thumbnails.py)を、一覧と同じ順に
+                    一覧        選んだグループの銘柄のミニチャート(core_thumbnails.py)を、一覧と同じ順に
                                 格子に並べる(gui_thumbgrid.py。スクリーニングのサムネイル一覧と同じ部品)。
-                                合図の日がないので ▼ の印は付けない(期間の終わりは最新のデータの日)。
+                                ユーザー設定のサムネイル: 銘柄のチャートの足の種類・ボリンジャー・出来高の段と、
+                                描いた図形をそのまま描く(charts/<コード>.json。図形を描き直すと作り直す)。
                                 列数(1 - 3)はホームの設定の「サムネイルの列数」で決める(スクリーニングと共通。
-                                settings.json の thumbnail_columns)。
-                                画像か「チャートへ」で、その銘柄を選んで個別の表示に切り替える
+                                settings.json の thumbnail_columns)
+                    マルチタイム  1 銘柄の日足・週足・月足を横に 3 枚並べた 1 枚の絵を、1 行に 1 銘柄ずつ並べる。
+                                チャートの設定・図形はどの足にも同じものを描く
+                    画像か「チャートへ」で、その銘柄を選んで個別の表示に切り替える
     入出力          「入出力」ボタンのメニュー(core_watchlist_io.py)。
                     エクスポート  選択中のグループ、または全グループを CSV(グループ,コード,銘柄名,ハート,上げ,下げ。
                                   UTF-8 BOM 付きで Excel で開ける)に書き出す。保有一覧は書き出さない
@@ -66,6 +69,7 @@
 import os
 import sys
 import tkinter as tk
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -74,7 +78,7 @@ from gui_theme import PAD, apply_theme
 from core_chartstore import migrate_drawings
 from gui_chart import DISPLAY_KEYS, ChartFrame
 from core_settings import app_title, current_settings, load_settings, update_settings
-from core_thumbnails import current_style
+from core_thumbnails import ASPECT, MULTI_TIMEFRAMES, USER_MULTI, USER_SINGLE, current_style
 from core_asset_value import asset_mtime, load_holdings
 from core_gather import GatherBusy, GatherCancelled, csv_path_for, gather, load_saved, resolve_code
 from core_listup_us import apply_user_symbols
@@ -94,7 +98,9 @@ from gui_thumbgrid import ThumbItem, ThumbnailGrid, toggled
 from gui_widgets import StockSearchBox
 
 LIST_WIDTH = 400      # 一覧の最初の幅(ピクセル)
-MODES = ("個別", "グループ")  # 右側の表示(チャート 1 銘柄 / グループのサムネイル)
+MODES = ("個別", "一覧", "マルチタイム")  # 右側の表示(チャート 1 銘柄 / サムネイル / 日足・週足・月足のサムネイル)
+# サムネイルの表示 -> core_thumbnails のユーザー設定のサムネイルの表示(pico_26121904)
+GRID_MODES = {"一覧": USER_SINGLE, "マルチタイム": USER_MULTI}
 GRID_MARKS = ("heart", "up", "down")  # グループの表示で出す印(いいね は出さない)
 HOLDINGS_CHECK_MS = 5000  # 保有一覧のために asset.json の更新を確かめる間隔(ミリ秒)
 HOLDINGS_NOTE = "保有一覧の銘柄は、資産管理の保有から自動で作られます({}は資産管理で行います)。"
@@ -716,7 +722,7 @@ class WatchlistFrame(ttk.Frame):
             self.status_var.set("保有している日本株がありません。資産管理で取引を登録すると、ここに出ます。")
         else:
             self.status_var.set("「銘柄の追加」欄に銘柄コードまたは銘柄名を入力して、銘柄を登録してください。")
-        if self.mode_var.get() == MODES[1]:
+        if self.mode_var.get() in GRID_MODES:
             self._refresh_grid()
         if codes:
             code = select if select in codes else codes[0]
@@ -736,14 +742,26 @@ class WatchlistFrame(ttk.Frame):
             )
         elif code != self.chart.code:
             self.chart.set_code(code)
-        self.grid_view.select(code, see=self.mode_var.get() == MODES[1])
+        self.grid_view.select(code, see=self.mode_var.get() in GRID_MODES)
         self.save()
 
     # ---- グループの表示(サムネイル) ----
 
+    def _grid_style(self):
+        """今のサムネイルの表示の描き方(ユーザー設定のサムネイル。チャートの足の種類・表示・図形を描く)。"""
+        return replace(self.thumb_style, user_mode=GRID_MODES[self.mode_var.get()])
+
     def _show_mode(self) -> None:
-        """右側を、チャート(個別)とサムネイルの格子(グループ)で入れ替える。"""
-        if self.mode_var.get() == MODES[1]:
+        """右側を、チャート(個別)とサムネイルの格子(一覧・マルチタイム)で入れ替える。
+
+        マルチタイムは、1 銘柄の日足・週足・月足を横に並べた 1 枚の絵を、1 行に 1 銘柄ずつ並べる(列数は設定によらない)。
+        """
+        mode = self.mode_var.get()
+        if mode in GRID_MODES:
+            if GRID_MODES[mode] == USER_MULTI:
+                self.grid_view.set_columns(1, ASPECT / len(MULTI_TIMEFRAMES))
+            else:
+                self.grid_view.set_columns(current_settings().thumbnail_columns, ASPECT)
             self.chart.pack_forget()
             self.grid_view.pack(fill="both", expand=True)
             self._refresh_grid()
@@ -755,6 +773,9 @@ class WatchlistFrame(ttk.Frame):
     def _refresh_grid(self) -> None:
         """選択中のグループの銘柄を、一覧と同じ順に格子に並べ、まだない画像を作り始める。"""
         codes = self.group["codes"]
+        style = self._grid_style()
+        # 作ってある画像が今の表示・チャートの状態(図形など)と違う銘柄は、並べる前に外して作り直す
+        missing = self.grid_view.missing(codes, style)
         items = []
         for code in codes:
             close, change = self._quote(code)
@@ -767,7 +788,6 @@ class WatchlistFrame(ttk.Frame):
         self.grid_view.set_items(items, self.marks, "このグループには銘柄がありません。")
         selected = self.tree.selection()
         self.grid_view.select(selected[0] if selected else None)
-        missing = self.grid_view.missing(codes)
         if not missing:
             return
 
@@ -778,7 +798,7 @@ class WatchlistFrame(ttk.Frame):
             self.status_var.set("")
 
         # 合図の日がないので None(▼ の印を付けない。期間の終わりは最新のデータの日)
-        self.grid_view.generate([(code, None) for code in missing], self.thumb_style, on_progress=progress,
+        self.grid_view.generate([(code, None) for code in missing], style, on_progress=progress,
                                 on_done=finished)
 
     def _toggle_mark(self, code: str, mark: str) -> None:

@@ -34,7 +34,7 @@ from tkinter import ttk
 from PIL import Image, ImageTk
 
 from core_settings import market_colors, profit_colors
-from core_thumbnails import ThumbnailStyle, make_thumbnails_parallel
+from core_thumbnails import ThumbnailStyle, cached_path, make_thumbnails_parallel
 from gui_theme import BORDER, CARD, DISABLED, PAD, TEXT_MUTED, fonts
 
 # 印の名前 -> (記号, 説明)。並びはボタンの並び
@@ -109,6 +109,7 @@ class ThumbnailGrid(ttk.Frame):
         self.shown_marks = tuple(m for m in MARKS if m in marks)
         self.chart_button = chart_button
         self.images: dict[str, Path | None] = {}  # 作った画像(コード -> 場所。作れなかった銘柄は None)
+        self.aspect = ASPECT  # 画像の高さ ÷ 幅(マルチタイムは横に 3 枚並べた絵なので、その 1/3)
         self._job = None                         # 作成中の印(止めたら None)
         self._cancel: threading.Event | None = None
         self.items: list[ThumbItem] = []
@@ -155,9 +156,11 @@ class ThumbnailGrid(ttk.Frame):
         self._layout()
         self.canvas.yview_moveto(0)
 
-    def set_columns(self, columns: int) -> None:
-        if columns != self.columns:
-            self.columns = columns
+    def set_columns(self, columns: int, aspect: float | None = None) -> None:
+        """列数(と画像の縦横比)を変える。aspect を省くと今の比のまま。"""
+        aspect = self.aspect if aspect is None else aspect
+        if columns != self.columns or aspect != self.aspect:
+            self.columns, self.aspect = columns, aspect
             self._layout()
 
     def set_image(self, code: str, path: Path | None) -> None:
@@ -175,9 +178,24 @@ class ThumbnailGrid(ttk.Frame):
     def generating(self) -> bool:
         return self._job is not None
 
-    def missing(self, codes) -> list[str]:
-        """codes のうち、まだ画像を作っていない(作ろうとしていない)銘柄。"""
-        return [c for c in codes if c not in self.images]
+    def missing(self, codes, style: ThumbnailStyle | None = None) -> list[str]:
+        """codes のうち、まだ画像を作っていない(作ろうとしていない)銘柄。
+
+        style を渡すと、作ってある画像が今の名前(core_thumbnails.cached_path)と違う銘柄も入れる
+        (チャートに図形を描き直したなど。ユーザー設定のサムネイルで、描き直したら作り直すため)。
+        """
+        if style is None:
+            return [c for c in codes if c not in self.images]
+        found = []
+        for code in codes:
+            if code not in self.images:
+                found.append(code)
+                continue
+            path = self.images[code]
+            if path is not None and path != cached_path(code, None, style):
+                self.images.pop(code)
+                found.append(code)
+        return found
 
     def generate(self, items: list[tuple[str, object]], style: ThumbnailStyle,
                  on_progress: Callable[[int, int], None] | None = None,
@@ -340,7 +358,7 @@ class ThumbnailGrid(ttk.Frame):
             self.cells[self.selected].frame.configure(style="SelectedCard.TFrame")
 
     def _draw_image(self, item: ThumbItem, cell: _Cell, width: int) -> None:
-        height = round(width * ASPECT)
+        height = round(width * self.aspect)
         cell.canvas.configure(width=width, height=height)
         key = (item.image, width)
         if key != cell.photo_key:

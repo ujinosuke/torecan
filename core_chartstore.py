@@ -72,6 +72,17 @@ def save_chart(code: str, display: dict | None, drawings: list[dict]) -> None:
     os.replace(temporary, path)
 
 
+def channel_lines(xy: list[tuple[float, float]]):
+    """平行チャンネルの 3 点から、基準線と平行線の両端を返す(チャートとサムネイルで共通に使う)。
+
+    1・2 点目が基準線。平行線は基準線と同じ傾きで、3 点目を通る。
+    """
+    (x0, y0), (x1, y1), (x2, y2) = xy
+    base_at_x2 = y0 + (y1 - y0) * (x2 - x0) / (x1 - x0) if x1 != x0 else y0
+    offset = y2 - base_at_x2
+    return ((x0, y0), (x1, y1)), ((x0, y0 + offset), (x1, y1 + offset))
+
+
 def delete_chart(code: str) -> None:
     """銘柄のファイルを消す(図形がなく、表示も既定に戻ったとき)。"""
     path = chart_path(code)

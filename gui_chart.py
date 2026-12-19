@@ -70,9 +70,9 @@ from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from gui_theme import ACCENT, apply_theme
 from core_gather import csv_path_for, load_saved, resolve_code
-from core_monthly import load_monthly, monthly_bars
+from core_monthly import load_monthly, monthly_bars, resample  # 足のまとめ方はサムネイルと共通(core_monthly)
 from core_markets import display_code, format_change, has_volume, is_commodity, is_crypto, is_fx, is_rate, price_digits
-from core_chartstore import chart_mtime, delete_chart, load_chart, save_chart
+from core_chartstore import channel_lines, chart_mtime, delete_chart, load_chart, save_chart
 from core_settings import app_title, load_settings, market_colors, update_settings
 from core_stocks import load_listed, load_stock_names, stock_index
 from gui_help import attach as attach_help
@@ -139,26 +139,6 @@ def price_indicators(bollinger: bool) -> list[Indicator]:
     """価格チャートに重ねるインジケーター。常に表示するものと、選んで表示するもの(ボリンジャーバンド)。"""
     return base_indicators() + ([BollingerBands()] if bollinger else [])
 
-
-def resample(daily: pd.DataFrame, rule: str | None) -> pd.DataFrame:
-    """日足を週足("W")や月足("M")にまとめる。日付は期間の最初の取引日。"""
-    if rule is None:
-        return daily
-    grouped = daily.assign(Date=daily.index).groupby(daily.index.to_period(rule))
-    return grouped.agg(
-        {"Date": "first", "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
-    ).set_index("Date")
-
-
-def channel_lines(xy: list[tuple[float, float]]):
-    """平行チャンネルの 3 点から、基準線と平行線の両端を返す。
-
-    1・2 点目が基準線。平行線は基準線と同じ傾きで、3 点目を通る。
-    """
-    (x0, y0), (x1, y1), (x2, y2) = xy
-    base_at_x2 = y0 + (y1 - y0) * (x2 - x0) / (x1 - x0) if x1 != x0 else y0
-    offset = y2 - base_at_x2
-    return ((x0, y0), (x1, y1)), ((x0, y0 + offset), (x1, y1 + offset))
 
 
 def segment_distance(p, a, b) -> float:

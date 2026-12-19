@@ -50,6 +50,19 @@ YEARS = 20  # 取る年数(月足 240 本。200 本移動平均線に足りる)
 STALE_DAYS = 14  # 日足の最終日がこれより前の銘柄は取らない(core_update.STALE_DAYS と同じ考え方)
 
 
+def resample(daily: pd.DataFrame, rule: str | None) -> pd.DataFrame:
+    """日足を週足("W")や月足("M")にまとめる。日付は期間の最初の取引日。rule が None なら日足のまま。
+
+    チャート(gui_chart.py)とサムネイル(core_thumbnails.py)で共通に使う。
+    """
+    if rule is None:
+        return daily
+    grouped = daily.assign(Date=daily.index).groupby(daily.index.to_period(rule))
+    return grouped.agg(
+        {"Date": "first", "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}
+    ).set_index("Date")
+
+
 def monthly_path_for(code: str) -> Path:
     """銘柄の月足 CSV("7203" -> monthly_database/T7203.csv)。"""
     return MONTHLY_DATABASE_DIR / csv_name(code)
