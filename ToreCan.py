@@ -16,7 +16,7 @@
                     米国の銘柄一覧(U2612.csv など。core_listup_us.py)があれば、米国株・米国指数も一緒に更新し、
                     米国の最終日・銘柄数も出す(最終日は市場ごと。米国は東部時間で判定する)。
                     日米の国債の利回り(金利。core_rates.py)も一緒に更新し、米国・日本の最終日を出す。
-                    ウォッチリスト・保有資産の銘柄を先に更新し(株価 → 会社指標)、残りはそのあと(core_update.py)。
+                    ウォッチリスト・保有一覧の銘柄を先に更新し(株価 → 会社指標)、残りはそのあと(core_update.py)。
                     会社指標(決算など。core_fundamentals.py)は、古い・未取得の銘柄を 1 回に上限の数まで取る。
                     会社指標の保存の状態(保存済みの数・一番古い取得・失敗の数)も出す。
                     銘柄設定の「会社指標全取得」の進み具合・結果も、このカードに出す(中止もここ)。
@@ -230,7 +230,7 @@ class IconRail(tk.Frame):
         settings.pack(side="bottom", fill="x", pady=(0, PAD))
 
     def launch(self, program: Program, args: tuple[str, ...] = ()) -> None:
-        """プログラムを別のプロセスで起動する。args は起動時の引数(例: ("--group", "保有資産"))。"""
+        """プログラムを別のプロセスで起動する。args は起動時の引数(例: ("--group", "保有一覧"))。"""
         if program.single and self.running[program.key]:
             self.home.set_message(f"{program.label}はすでに起動しています(2 つ開くと、保存で互いの変更を上書きするため)。")
             return
@@ -1040,11 +1040,11 @@ class AssetCard:
         self.checked = 0.0
         font = fonts(parent)
         self.card, header, body = make_card(parent, "資産", "asset")
-        # 銘柄比較を、保有資産のグループを選んだ状態で開く
+        # 銘柄比較を、保有一覧のグループを選んだ状態で開く
         compare = next(p for p in PROGRAMS if p.key == "compare")
-        ttk.Button(header, text=" 保有資産を比較", image=icon("compare", 24, "accent") or "", compound="left",
+        ttk.Button(header, text=" 保有一覧を比較", image=icon("compare", 24, "accent") or "", compound="left",
                    style="CardIcon.TButton",
-                   command=lambda: home.rail.launch(compare, ("--group", "保有資産"))).pack(side="right")
+                   command=lambda: home.rail.launch(compare, ("--group", "保有一覧"))).pack(side="right")
         ttk.Label(body, text="総資産", style="CardMuted.TLabel").pack(side="top", anchor="w")
         self.total_label = ttk.Label(body, text="―", style="Card.TLabel", font=(font["title"][0], 18, "bold"))
         self.total_label.pack(side="top", anchor="w")

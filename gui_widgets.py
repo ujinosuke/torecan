@@ -24,7 +24,7 @@ from tkinter import messagebox, ttk
 
 from core_markets import display_code
 from core_stocks import MAX_CANDIDATES, Stock, search_stocks
-from core_watchlist import RESERVED_NAMES, WATCHLIST_PATH, add_codes, group_names, name_error
+from core_watchlist import MAX_CODES, RESERVED_NAMES, WATCHLIST_PATH, add_codes_counted, group_names, name_error
 
 CANDIDATE_ROWS = 8   # 候補の欄の高さ(行数)
 DROPDOWN_WIDTH = 44  # 重ねて出す候補の欄の幅(文字数)
@@ -190,7 +190,8 @@ def ask_watchlist_group(parent, count: int) -> str | None:
     frame = ttk.Frame(window, padding=12)
     frame.pack(fill="both", expand=True)
     ttk.Label(frame, text=f"{count} 銘柄を追加するグループ(新しい名前を入力すると作ります)\n"
-                           "グループはウォッチリストと銘柄比較で共通です", justify="left").pack(side="top", anchor="w")
+                           f"グループはウォッチリストと銘柄比較で共通です(1 グループ {MAX_CODES} 銘柄まで)",
+              justify="left").pack(side="top", anchor="w")
     names = group_names()
     name_var = tk.StringVar(value=names[0])
     box = ttk.Combobox(frame, textvariable=name_var, values=names, width=30)
@@ -199,7 +200,7 @@ def ask_watchlist_group(parent, count: int) -> str | None:
 
     def accept(_event=None):
         name = name_var.get().strip()
-        if name in RESERVED_NAMES:  # 銘柄比較の固定のグループの名前では作れない
+        if name in RESERVED_NAMES:  # 固定のグループ(保有一覧・注目銘柄)の名前では作れない
             messagebox.showerror("グループに追加", name_error(name, []), parent=window)
             return
         if name:
@@ -226,12 +227,15 @@ def add_to_watchlist(parent, codes: list[str], app_name: str) -> str:
     if group is None:
         return ""
     try:
-        added = add_codes(group, codes)
+        added, over = add_codes_counted(group, codes)
     except (OSError, ValueError) as e:
         messagebox.showerror(app_name, f"{WATCHLIST_PATH.name} に保存できません。\n{e}", parent=parent)
         return ""
-    skipped = len(set(codes)) - added
-    return f"グループ「{group}」に {added} 銘柄を追加しました" + (f"(登録済み {skipped} 銘柄)。" if skipped else "。")
+    skipped = len(set(codes)) - added - over
+    notes = [f"登録済み {skipped} 銘柄"] if skipped else []
+    if over:
+        notes.append(f"上限 {MAX_CODES} 銘柄を超える {over} 銘柄は追加せず")
+    return f"グループ「{group}」に {added} 銘柄を追加しました" + (f"({'、'.join(notes)})。" if notes else "。")
 
 
 class SortableTree(ttk.Frame):

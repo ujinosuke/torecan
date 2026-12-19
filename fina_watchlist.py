@@ -6,12 +6,15 @@
 
 グループは銘柄比較(fina_compare.py)と共有する。どちらで変えても、もう片方に出る
 (同時に開いているときは、ウィンドウに戻ってきたときに読み直す)。
-「保有資産」は銘柄比較の固定のグループの名前なので、ここでは作れない。
+グループの仕様は groups-spec.md。
 
-一番上の「保有一覧」は固定のグループで、資産管理(asset.json)で今保有している日本株が、評価額の大きい順に
-自動で入る(watchlist.json には保存しない)。名前変更・削除・銘柄の追加・削除・並べ替えはできない
-(銘柄は資産管理で取引を入れると変わる)。資産管理で保有が変わったら、自動で作り直す
-(ウィンドウに戻ってきたとき・数秒ごとに asset.json の更新を確かめる)。
+一覧の先頭の 2 つは固定のグループ(watchlist.json には保存しない。名前変更・削除・銘柄の追加・削除・並べ替えはできない。
+銘柄比較にも同じ名前で出る)。
+    保有一覧    資産管理(asset.json)で今保有している日本株・米国株・投資信託が、評価額の大きい順に自動で入る
+                (銘柄は資産管理で取引を入れると変わる)。資産管理で保有が変わったら、自動で作り直す
+                (ウィンドウに戻ってきたとき・数秒ごとに asset.json の更新を確かめる)
+    注目銘柄    ♥・▲・▼ の印を付けた銘柄が、♥ → ▲ → ▼ の順(それぞれコードの順)に自動で入る。印がなくても出す
+ふつうのグループは 1 つ 102 銘柄まで(core_watchlist.MAX_CODES)。
 
 登録した内容は、ルートディレクトリの watchlist.json に保存し、次回の起動時に自動で読み込む。
 チャートの表示と図形は、どのプログラムから開いても同じになるよう、銘柄ごとに charts フォルダに保存する
@@ -32,7 +35,9 @@
     python fina_watchlist.py U_AAPL  # 米国株・米国指数は U_ + ティッカー(^GSPC・AAPL の形でもよい)
 
 操作:
-    グループ        上の欄で選ぶ。「新規」「名前変更」「削除」ボタンで編集する(保有一覧は編集できない)
+    グループ        上の欄で選ぶ。「新規」ボタンでグループを作る。名前変更・削除・並べ替えは
+                    「グループ編集」→「編集…」の画面で行う(固定のグループは編集できない)。
+                    銘柄と印のまとめての編集も、その画面(gui_groupedit.py)で行う
     銘柄の登録      「銘柄の追加」欄に銘柄コードまたは銘柄名の一部を入力すると、候補が出る。
                     上下キーで選んで Enter、または候補をダブルクリックで、選択中のグループに登録する。
                     空白で区切ると、すべての語を含む銘柄に絞り込む。
@@ -53,15 +58,17 @@
                     マルチタイム  1 銘柄の日足・週足・月足を横に 3 枚並べた 1 枚の絵を、1 行に 1 銘柄ずつ並べる。
                                 チャートの設定・図形はどの足にも同じものを描く
                     画像か「チャートへ」で、その銘柄を選んで個別の表示に切り替える
-    入出力          「入出力」ボタンのメニュー(core_watchlist_io.py)。
+    グループ編集    「グループ編集」ボタンのメニュー。「編集…」でグループ編集の画面(gui_groupedit.py)を開く。
+                    エクスポート・インポートは core_watchlist_io.py。
                     エクスポート  選択中のグループ、または全グループを CSV(グループ,コード,銘柄名,ハート,上げ,下げ。
-                                  UTF-8 BOM 付きで Excel で開ける)に書き出す。保有一覧は書き出さない
+                                  UTF-8 BOM 付きで Excel で開ける)に書き出す。固定のグループは書き出さない
                     インポート    エクスポートした CSV か、コードだけのテキスト・CSV(7203・AAPL・USDJPY などの混在可)を
                                   取り込む。グループの列がない行は、確認の画面で選んだグループに入れる。
                                   取り込む前に、追加されるグループと銘柄数・取り込めない行を確認に出す。
                                   見つからない米国のティッカー(ANT など)は、確認の画面でチェックを入れると Yahoo で調べ、
                                   あれば米国の追加銘柄(listed_stocks/user_symbols.csv)に登録して株価を取ってから取り込む
-    印              グループの表示で、♥ ハート / ▲ 上げ / ▼ 下げ を付け外しする(いいね は出さない)。
+    印              グループの表示とグループ編集の画面で、♥ お気に入り / ▲ 上がる見立て / ▼ 下がる見立て を
+                    付け外しする(いいね は出さない。スクリーニングなどで使う予定)。印を付けた銘柄は「注目銘柄」に入る。
                     上げと下げはどちらか 1 つ(もう一度押すと外れる)。印は銘柄ごとに watchlist.json の
                     marks に保存し、次の起動でも残る(同じ銘柄なら、どのグループでも同じ印)
 """
@@ -70,29 +77,24 @@ import os
 import sys
 import tkinter as tk
 from dataclasses import replace
-from datetime import date
-from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import messagebox, simpledialog, ttk
 
-from gui_theme import PAD, apply_theme
+from gui_theme import apply_theme
 from core_chartstore import migrate_drawings
 from gui_chart import DISPLAY_KEYS, ChartFrame
 from core_settings import app_title, current_settings, load_settings, update_settings
 from core_thumbnails import ASPECT, MULTI_TIMEFRAMES, USER_MULTI, USER_SINGLE, current_style
 from core_asset_value import asset_mtime, load_holdings
-from core_gather import GatherBusy, GatherCancelled, csv_path_for, gather, load_saved, resolve_code
-from core_listup_us import apply_user_symbols
+from core_gather import csv_path_for, load_saved, resolve_code
 from core_markets import display_code, format_change, format_price, is_fx, is_rate
 from core_stocks import load_listed, stock_index
 from core_watchlist import (
-    HOLDINGS_LIST, RESERVED_NAMES, WATCHLIST_PATH, add_codes, create_group, delete_group, load_groups, load_marks, move_code, name_error,
-    parse_groups, parse_marks, read_watchlist, remove_codes, rename_group, set_marks, watchlist_mtime,
-    write_selected,
+    FEATURED_LIST, FIXED_GROUPS, HOLDINGS_LIST, WATCHLIST_PATH, add_codes_counted, create_group,
+    featured_codes, limit_message, load_groups, load_marks, move_code, name_error, parse_groups,
+    parse_marks, read_watchlist, remove_codes, set_marks, watchlist_mtime, write_selected,
 )
-from core_user_symbols import append_user_symbols, lookup_us_ticker
-from core_watchlist_io import (
-    apply_import, code_resolver, parse_import, plan_import, read_import_text, unknown_tickers, write_export,
-)
+from gui_groupedit import open_group_editor
+from gui_groupio import export_groups, group_edit_button, import_groups
 from gui_menu import SHOWING, MenuAction, bind_tree, popup_stock_menu
 from gui_thumbgrid import ThumbItem, ThumbnailGrid, toggled
 from gui_widgets import StockSearchBox
@@ -103,7 +105,11 @@ MODES = ("個別", "一覧", "マルチタイム")  # 右側の表示(チャー�
 GRID_MODES = {"一覧": USER_SINGLE, "マルチタイム": USER_MULTI}
 GRID_MARKS = ("heart", "up", "down")  # グループの表示で出す印(いいね は出さない)
 HOLDINGS_CHECK_MS = 5000  # 保有一覧のために asset.json の更新を確かめる間隔(ミリ秒)
-HOLDINGS_NOTE = "保有一覧の銘柄は、資産管理の保有から自動で作られます({}は資産管理で行います)。"
+# 固定のグループを変えようとしたときの案内({} は「追加」「削除」など)
+FIXED_NOTES = {
+    HOLDINGS_LIST: "保有一覧の銘柄は、資産管理の保有から自動で作られます({}は資産管理で行います)。",
+    FEATURED_LIST: "注目銘柄は、♥・▲・▼ の印を付けた銘柄から自動で作られます({}はできません。印を付け外ししてください)。",
+}
 
 # 一覧の列(列の名前 -> (見出し、幅、文字の寄せ方))
 LIST_COLUMNS = {
@@ -135,92 +141,6 @@ def migrate_chart_state(chart: dict) -> None:
         pass  # 引き継げなくても、ウォッチリストは使える(次の起動でもう一度試す)
 
 
-def safe_file_name(name: str) -> str:
-    """グループの名前を、ファイル名に使える形にする(使えない文字は _ に)。"""
-    return "".join("_" if c in '\\/:*?"<>|' else c for c in name).strip() or "group"
-
-
-class ImportDialog(tk.Toplevel):
-    """インポートの確認。グループの列がない行の取り込み先を選び、追加されるグループと銘柄数を見てから取り込む。
-
-    result は取り込むときの予定(core_watchlist_io.ImportPlan)。取り消したときは None。
-    group は取り込み先に選んだグループ。register は、見つからない米国のティッカー(unknown)を
-    追加銘柄として登録してから取り込むか(チェックを入れたとき True)。
-    """
-
-    def __init__(self, parent, file_name: str, group_names: list[str], default: str, plan_for,
-                 needs_group: bool, unknown: list[str] | None = None):
-        super().__init__(parent)
-        self.title("ウォッチリストのインポート")
-        self.transient(parent.winfo_toplevel())
-        self.resizable(False, False)
-        self.plan_for = plan_for
-        self.result = None
-        self.group = default
-        self.unknown = unknown or []
-        self.register_var = tk.BooleanVar(value=False)
-        frame = ttk.Frame(self, padding=PAD * 2)
-        frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text=f"{file_name} を取り込みます。", justify="left").pack(side="top", anchor="w")
-        self.group_var = tk.StringVar(value=default)
-        if needs_group:
-            row = ttk.Frame(frame)
-            row.pack(side="top", fill="x", pady=(PAD, 0))
-            ttk.Label(row, text="グループの指定がない銘柄の取り込み先(新しい名前を入力すると作ります)").pack(
-                side="top", anchor="w")
-            box = ttk.Combobox(row, textvariable=self.group_var, values=group_names, width=30)
-            box.pack(side="top", anchor="w", pady=(4, 0))
-            box.bind("<<ComboboxSelected>>", lambda e: self._update())
-            box.bind("<KeyRelease>", lambda e: self._update())
-        self.summary_var = tk.StringVar()
-        ttk.Label(frame, textvariable=self.summary_var, justify="left", wraplength=520).pack(
-            side="top", anchor="w", pady=(PAD, PAD))
-        if self.unknown:  # 見つからない米国のティッカーは、Yahoo で調べて追加銘柄に登録できる
-            names = " ".join(code.removeprefix("U_") for code in self.unknown[:10])
-            more = f" ほか {len(self.unknown) - 10}" if len(self.unknown) > 10 else ""
-            ttk.Checkbutton(
-                frame, variable=self.register_var, command=self._update,
-                text=f"見つからない米国のティッカー {len(self.unknown)} 件({names}{more})を Yahoo で調べ、\n"
-                     "あれば米国の追加銘柄(listed_stocks/user_symbols.csv)に登録して取り込む",
-            ).pack(side="top", anchor="w", pady=(0, PAD))
-        buttons = ttk.Frame(frame)
-        buttons.pack(side="top", anchor="e")
-        self.ok_button = ttk.Button(buttons, text="取り込む", style="Accent.TButton", command=self._accept)
-        self.ok_button.pack(side="left")
-        ttk.Button(buttons, text="取消", command=self.destroy).pack(side="left", padx=(4, 0))
-        self.bind("<Escape>", lambda e: self.destroy())
-        self.plan = None
-        self._update()
-        self.grab_set()
-        self.wait_window()
-
-    def _update(self) -> None:
-        """取り込み先に合わせて、予定を作り直して出す。"""
-        name = self.group_var.get().strip()
-        if name in RESERVED_NAMES or not name:
-            self.plan = None
-            self.summary_var.set("取り込み先のグループを選んでください(固定のグループには取り込めません)。")
-            self.ok_button.state(["disabled"])
-            return
-        self.plan = self.plan_for(name)
-        self.summary_var.set(self.plan.summary())
-        self.ok_button.state(["!disabled"] if self._acceptable() else ["disabled"])
-
-    def _acceptable(self) -> bool:
-        """取り込めることがあるか(予定に変化がある、または追加銘柄の登録を選んだ)。"""
-        return self.plan is not None and (not self.plan.empty or (bool(self.unknown) and self.register_var.get()))
-
-    def _accept(self) -> None:
-        if self._acceptable():
-            self.result = self.plan
-            self.group = self.group_var.get().strip()
-            self.destroy()
-
-    @property
-    def register(self) -> bool:
-        return bool(self.unknown) and self.register_var.get()
-
-
 class WatchlistFrame(ttk.Frame):
     """グループと銘柄の一覧(左)と、チャート(右)をまとめた部品。"""
 
@@ -230,13 +150,15 @@ class WatchlistFrame(ttk.Frame):
         self.listed = load_listed(us=True, rates=True, fx=True, commodities=True, crypto=True)
         # 保有一覧(固定のグループ)の銘柄。資産管理の保有から作る(評価額の大きい順)
         self.asset_mtime = asset_mtime()
-        self.holding_codes: list[str] = list(load_holdings())
-        self.groups = self._with_holdings(parse_groups(data.get("groups")))
-        self.group_index = 1  # 前回の選択がなければ、保有一覧の次(保存しているグループの先頭)
-        self.quotes: dict[str, tuple[str, str]] = {}  # コード -> (終値、前日比) の表示
+        holdings = load_holdings()
+        self.holding_codes: list[str] = list(holdings)
+        self.holding_names = {code: info.name for code, info in holdings.items()}  # 銘柄一覧にない投資信託などの名前
         # 銘柄の印(コード -> {heart / up / down})。watchlist.json の marks に保存する。
         # サムネイルの格子と同じ辞書を使うので、入れ替えずに中身を変える
         self.marks: dict[str, set[str]] = parse_marks(data.get("marks"))
+        self.groups = self._with_fixed(parse_groups(data.get("groups")))
+        self.group_index = len(FIXED_GROUPS)  # 前回の選択がなければ、固定のグループの次(保存しているグループの先頭)
+        self.quotes: dict[str, tuple[str, str]] = {}  # コード -> (終値、前日比) の表示
         self.thumb_style = current_style()  # サムネイルの描き方(全体設定の色など。起動時に 1 回決める)
         # 他のプログラム(銘柄比較・fina_asset.py など)が変えたかを見るための、読んだときの更新時刻
         self.saved_mtime = watchlist_mtime()
@@ -283,9 +205,18 @@ class WatchlistFrame(ttk.Frame):
         """保有一覧(固定のグループ)を選んでいるか。"""
         return self.group["name"] == HOLDINGS_LIST
 
-    def _with_holdings(self, groups: list[dict]) -> list[dict]:
-        """保存しているグループの前に、保有一覧(固定のグループ)を足す。"""
-        return [{"name": HOLDINGS_LIST, "codes": list(self.holding_codes)}, *groups]
+    @property
+    def is_fixed(self) -> bool:
+        """固定のグループ(保有一覧・注目銘柄)を選んでいるか。"""
+        return self.group["name"] in FIXED_GROUPS
+
+    def _fixed_note(self, action: str) -> str:
+        return FIXED_NOTES[self.group["name"]].format(action)
+
+    def _with_fixed(self, groups: list[dict]) -> list[dict]:
+        """保存しているグループの前に、固定のグループ(保有一覧・注目銘柄)を足す。"""
+        return [{"name": HOLDINGS_LIST, "codes": list(self.holding_codes)},
+                {"name": FEATURED_LIST, "codes": featured_codes(self.marks)}, *groups]
 
     # ---- 画面の組み立て ----
 
@@ -296,12 +227,12 @@ class WatchlistFrame(ttk.Frame):
         self.group_box = ttk.Combobox(bar, state="readonly", width=14)
         self.group_box.pack(side="left", fill="x", expand=True, padx=(4, 4))
         self.group_box.bind("<<ComboboxSelected>>", lambda e: self._on_group_selected())
-        self.edit_buttons = []  # 保有一覧では使えないボタン(名前変更・削除・↑・↓・銘柄の削除)
-        for text, command in (("新規", self.new_group), ("名前変更", self.rename_group), ("削除", self.delete_group)):
-            button = ttk.Button(bar, text=text, width=len(text) * 2 + 1, command=command)
-            button.pack(side="left", padx=(0, 2))
-            if text != "新規":
-                self.edit_buttons.append(button)
+        self.edit_buttons = []  # 固定のグループでは使えないボタン(↑・↓・銘柄の削除)
+        # グループの名前変更・削除・並べ替えは「グループ編集」の画面で行う(ここは新規だけ)
+        ttk.Button(bar, text="新規", width=5, command=self.new_group).pack(side="left", padx=(0, 2))
+        # グループ編集の画面と、グループの書き出し・取り込み(CSV。gui_groupio.py)。新規の右隣
+        group_edit_button(bar, on_edit=self.open_editor, on_export=self.export_groups,
+                          on_import=self.import_groups).pack(side="left")
 
     def _build_mode_bar(self, parent):
         """右側の表示(個別・グループ)。グループの表示の列数は、ホームの設定(サムネイルの列数)で決める。"""
@@ -312,15 +243,6 @@ class WatchlistFrame(ttk.Frame):
         for mode in MODES:
             ttk.Radiobutton(bar, text=mode, value=mode, variable=self.mode_var, command=self._show_mode).pack(
                 side="left", padx=(0, 8))
-        # グループの書き出し・取り込み(CSV)
-        io_button = ttk.Menubutton(bar, text="入出力")
-        menu = tk.Menu(io_button, tearoff=False)
-        menu.add_command(label="選択中のグループをエクスポート…", command=lambda: self.export_groups(all_groups=False))
-        menu.add_command(label="全グループをエクスポート…", command=lambda: self.export_groups(all_groups=True))
-        menu.add_separator()
-        menu.add_command(label="インポート…", command=self.import_groups)
-        io_button.configure(menu=menu)
-        io_button.pack(side="right")
 
     def _build_search(self, parent):
         self.search = StockSearchBox(
@@ -365,7 +287,7 @@ class WatchlistFrame(ttk.Frame):
         """銘柄の右クリックのメニュー。チャートは右に出しているので「チャートを開く」はグレー。"""
         codes = self.group["codes"]
         i = codes.index(code) if code in codes else -1
-        editable = not self.is_holdings  # 保有一覧は並べ替え・削除ができない
+        editable = not self.is_fixed  # 固定のグループは並べ替え・削除ができない
         popup_stock_menu(self.tree, event, codes=[code], app_name="fina_watchlist", chart_note=SHOWING, actions=[
             MenuAction("上へ", lambda: self.move_stock(-1), enabled=editable and i > 0),
             MenuAction("下へ", lambda: self.move_stock(1), enabled=editable and 0 <= i < len(codes) - 1),
@@ -402,7 +324,7 @@ class WatchlistFrame(ttk.Frame):
             messagebox.showerror("fina_watchlist", f"{WATCHLIST_PATH.name} に保存できません。\n{e}", parent=self)
             return False
         self.saved_mtime = watchlist_mtime()
-        self._set_groups(self._with_holdings(groups), group or self.group["name"], select)
+        self._set_groups(self._with_fixed(groups), group or self.group["name"], select)
         return True
 
     def _set_groups(self, groups: list[dict], name: str, select: str | None) -> None:
@@ -421,17 +343,19 @@ class WatchlistFrame(ttk.Frame):
         if mtime == self.saved_mtime:
             return
         try:
-            groups = self._with_holdings(load_groups())
+            saved = load_groups()
         except (OSError, ValueError):
             return  # 読めないときは、今の表示のまま(次に戻ってきたときにもう一度試す)
         self.saved_mtime = mtime
         marks = load_marks()
-        if marks != self.marks:  # 印も読み直す(同じ辞書の中身を入れ替える。格子と共有しているので)
+        marks_changed = marks != self.marks
+        if marks_changed:  # 印も読み直す(同じ辞書の中身を入れ替える。格子と共有しているので)
             self.marks.clear()
             self.marks.update(marks)
-            if groups == self.groups:
-                self._refresh_grid()
+        groups = self._with_fixed(saved)  # 注目銘柄は読み直した印から作る
         if groups == self.groups:
+            if marks_changed and self.mode_var.get() in GRID_MODES:
+                self._refresh_grid()
             return
         selected = self.tree.selection()
         self._set_groups(groups, self.group["name"], selected[0] if selected else None)
@@ -447,7 +371,9 @@ class WatchlistFrame(ttk.Frame):
         if mtime == self.asset_mtime:
             return
         self.asset_mtime = mtime
-        codes = list(load_holdings())
+        holdings = load_holdings()
+        self.holding_names = {code: info.name for code, info in holdings.items()}
+        codes = list(holdings)
         if codes == self.holding_codes:
             return
         self.holding_codes = codes
@@ -458,11 +384,16 @@ class WatchlistFrame(ttk.Frame):
 
     # ---- グループ ----
 
+    def open_editor(self) -> None:
+        """グループ編集の画面(gui_groupedit.py)を開く。変えたら、その場で読み直して表示し直す。"""
+        open_group_editor(self, self.listed, holdings=lambda: self.holding_codes, names=self._stock_name,
+                          on_change=self._reload_if_changed, select=self.group["name"])
+
     def _refresh_groups(self):
         self.group_box.configure(values=[group["name"] for group in self.groups])
         self.group_box.current(self.group_index)
-        for button in self.edit_buttons:  # 保有一覧は名前変更・削除・並べ替え・銘柄の削除ができない
-            button.state(["disabled"] if self.is_holdings else ["!disabled"])
+        for button in self.edit_buttons:  # 固定のグループは並べ替え・銘柄の削除ができない
+            button.state(["disabled"] if self.is_fixed else ["!disabled"])
 
     def _on_group_selected(self):
         self.group_index = self.group_box.current()
@@ -488,32 +419,6 @@ class WatchlistFrame(ttk.Frame):
         if name is not None and self._apply(create_group, name, group=name):
             self.save()
 
-    def rename_group(self) -> None:
-        """選択中のグループの名前を変える。"""
-        if self.is_holdings:
-            self.status_var.set("保有一覧は固定のグループなので、名前を変えられません。")
-            return
-        name = self._ask_group_name("グループの名前変更", self.group["name"])
-        selected = self.tree.selection()
-        if name is not None and self._apply(rename_group, self.group["name"], name, group=name,
-                                            select=selected[0] if selected else None):
-            self.save()
-
-    def delete_group(self) -> None:
-        """選択中のグループを消す。最後の 1 つを消したときは、空のグループを作り直す。"""
-        if self.is_holdings:
-            self.status_var.set("保有一覧は固定のグループなので、削除できません。")
-            return
-        group = self.group
-        if group["codes"] and not messagebox.askyesno(
-            "fina_watchlist",
-            f"グループ「{group['name']}」と、登録されている {len(group['codes'])} 銘柄を削除しますか?",
-            parent=self,
-        ):
-            return
-        if self._apply(delete_group, group["name"]):
-            self.save()
-
     # ---- 銘柄の登録 ----
 
     def show_code(self, code: str) -> None:
@@ -531,11 +436,16 @@ class WatchlistFrame(ttk.Frame):
 
     def add_stock(self, code: str) -> None:
         """銘柄を選択中のグループに登録して選ぶ。登録済みなら選ぶだけ。"""
-        if self.is_holdings and code not in self.group["codes"]:
-            self.status_var.set(HOLDINGS_NOTE.format("追加"))
+        if self.is_fixed and code not in self.group["codes"]:
+            self.status_var.set(self._fixed_note("追加"))
             return
         added = code not in self.group["codes"]
-        if added and not self._apply(add_codes, self.group["name"], [code], select=code):
+        counted: list[tuple[int, int]] = []
+        if added and not self._apply(lambda: counted.append(add_codes_counted(self.group["name"], [code])),
+                                     select=code):
+            return
+        if counted and counted[0][1]:  # 上限(102 銘柄)で足せなかった
+            self.status_var.set(limit_message(self.group["name"], counted[0][1]))
             return
         self._refresh_stocks(select=code)
         if not added:
@@ -544,8 +454,8 @@ class WatchlistFrame(ttk.Frame):
 
     def remove_stock(self) -> None:
         """選択中の銘柄を、選択中のグループから外す。次の銘柄(なければ前の銘柄)を選ぶ。"""
-        if self.is_holdings:
-            self.status_var.set(HOLDINGS_NOTE.format("削除"))
+        if self.is_fixed:
+            self.status_var.set(self._fixed_note("削除"))
             return
         selected = self.tree.selection()
         if not selected:
@@ -559,8 +469,8 @@ class WatchlistFrame(ttk.Frame):
 
     def move_stock(self, step: int) -> None:
         """選択中の銘柄を、一覧の中で上(step=-1)または下(step=1)に動かす。"""
-        if self.is_holdings:
-            self.status_var.set("保有一覧は、評価額の大きい順に並びます(並べ替えはできません)。")
+        if self.is_fixed:
+            self.status_var.set(self._fixed_note("並べ替え"))
             return
         selected = self.tree.selection()
         if not selected:
@@ -574,124 +484,40 @@ class WatchlistFrame(ttk.Frame):
     # ---- 入出力(CSV) ----
 
     def export_groups(self, all_groups: bool) -> None:
-        """選択中のグループ(all_groups なら保有一覧を除く全グループ)を CSV に書き出す。"""
-        if not all_groups and self.is_holdings:
-            self.status_var.set("保有一覧は資産管理の保有から自動で作られるので、エクスポートしません。")
+        """選択中のグループ(all_groups なら固定のグループを除く全グループ)を CSV に書き出す。"""
+        if not all_groups and self.is_fixed:
+            self.status_var.set(f"{self.group['name']}は自動で作られる固定のグループなので、エクスポートしません。")
             return
-        groups = [g for g in self.groups if g["name"] != HOLDINGS_LIST] if all_groups else [self.group]
-        stem = "watchlist_all" if all_groups else f"watchlist_{safe_file_name(self.group['name'])}"
-        path = filedialog.asksaveasfilename(
-            parent=self, title="ウォッチリストのエクスポート", initialfile=f"{stem}_{date.today():%Y%m%d}.csv",
-            defaultextension=".csv", filetypes=[("CSV ファイル", "*.csv")],
-        )
-        if not path:
-            return
-        try:
-            count = write_export(Path(path), groups, self.marks, self._stock_name)
-        except OSError as e:  # Excel で開いたままのファイルに上書きしようとした、など
-            messagebox.showerror("fina_watchlist", f"保存できません。\n{e}", parent=self)
-            return
-        self.status_var.set(f"{Path(path).name} に {len(groups)} グループ・{count} 銘柄をエクスポートしました。")
+        groups = [g for g in self.groups if g["name"] not in FIXED_GROUPS] if all_groups else [self.group]
+        message = export_groups(self, "fina_watchlist", groups, self.marks, self._stock_name, all_groups)
+        if message:
+            self.status_var.set(message)
 
     def import_groups(self) -> None:
-        """CSV・テキストのコードを、ウォッチリストに取り込む(取り込む前に確認を出す)。"""
-        path = filedialog.askopenfilename(
-            parent=self, title="ウォッチリストのインポート",
-            filetypes=[("CSV・テキスト", "*.csv *.txt"), ("すべてのファイル", "*.*")],
-        )
-        if not path:
+        """CSV・テキストのコードを、ウォッチリストに取り込む(取り込む前に確認を出す。gui_groupio.py)。"""
+        saved = [g for g in self.groups if g["name"] not in FIXED_GROUPS]
+        default = self.group["name"] if not self.is_fixed else saved[0]["name"]
+        result = import_groups(self, "fina_watchlist", self.listed, saved, self.marks, default, self.status_var.set)
+        if result is None:
             return
-        try:
-            items, problems = parse_import(read_import_text(Path(path)))
-        except (OSError, UnicodeDecodeError) as e:
-            messagebox.showerror("fina_watchlist", f"ファイルを読めません。\n{e}", parent=self)
-            return
-        if not items and not problems:
-            self.status_var.set(f"{Path(path).name} に銘柄のコードがありません。")
-            return
-        resolve = code_resolver(set(self.listed.index), lambda code: csv_path_for(code).exists())
-        saved = [g for g in self.groups if g["name"] != HOLDINGS_LIST]
-        default = self.group["name"] if not self.is_holdings else saved[0]["name"]
-
-        def plan_for(group: str):
-            return plan_import(items, problems, saved, self.marks, group, resolve)
-
-        unknown = unknown_tickers(plan_for(default))
-        dialog = ImportDialog(self, Path(path).name, [g["name"] for g in saved], default, plan_for,
-                              needs_group=any(item.group is None for item in items), unknown=unknown)
-        plan = dialog.result
-        if plan is None:
-            return
-        registered: list[str] = []
-        if dialog.register:
-            registered = self._register_user_symbols(unknown)
-            if registered:  # 一覧が増えたので、コードを解釈し直して予定を作り直す
-                resolve = code_resolver(set(self.listed.index), lambda code: csv_path_for(code).exists())
-                plan = plan_for(dialog.group)
-        if plan.empty:
-            self.status_var.set("取り込む銘柄はありませんでした(見つからないティッカーは、Yahoo にもありませんでした)。")
-            return
-        try:
-            groups = apply_import(plan)
-        except (OSError, ValueError) as e:
-            messagebox.showerror("fina_watchlist", f"{WATCHLIST_PATH.name} に保存できません。\n{e}", parent=self)
-            return
+        if result.listed is not None:  # 米国の追加銘柄を登録したので、一覧・検索の候補を読み直す
+            self.listed = result.listed
+            self.search.index = stock_index(self.listed)
         self.saved_mtime = watchlist_mtime()
         marks = load_marks()
         self.marks.clear()  # 格子と共有している辞書なので、中身を入れ替える
         self.marks.update(marks)
-        target = next(iter(plan.additions), self.group["name"])
-        self._set_groups(self._with_holdings(groups), target, None)
-        self._refresh_grid()
+        # 一覧・マルチタイムの表示なら、_set_groups の中で格子も並べ直す(個別の表示では並べない)
+        self._set_groups(self._with_fixed(result.groups), result.target or self.group["name"], None)
         self.save()
-        skipped = f"、取り込めない行 {len(plan.problems)}" if plan.problems else ""
-        added = (f"追加銘柄に {' '.join(display_code(c) for c in registered)} を登録し、" if registered else "")
-        self.status_var.set(f"{added}{plan.added} 銘柄を取り込みました(新しいグループ {len(plan.new_groups)}、"
-                            f"印 {len(plan.marks)}、登録済み {plan.duplicates}{skipped})。")
-
-    def _register_user_symbols(self, codes: list[str]) -> list[str]:
-        """米国のティッカーを Yahoo で調べ、あれば追加銘柄のファイルに足して米国の銘柄一覧に反映し、株価も取る。
-
-        登録した銘柄キーを返す。一覧・検索の候補も読み直す。株価を取れなかったとき(別の画面でデータ更新中など)は、
-        次のデータ更新で取る。
-        """
-        top = self.winfo_toplevel()
-        top.configure(cursor="watch")
-        try:
-            found = []
-            for i, code in enumerate(codes, start=1):
-                self.status_var.set(f"Yahoo で調べています… {i}/{len(codes)} {display_code(code)}")
-                self.update()
-                symbol = lookup_us_ticker(code)
-                if symbol is not None:
-                    found.append(symbol)
-            if not found:
-                return []
-            try:
-                append_user_symbols(found)
-                apply_user_symbols()
-            except (OSError, KeyError, ValueError) as e:  # FileNotFoundError(米国の一覧がない)も OSError
-                messagebox.showerror("fina_watchlist", f"追加銘柄を登録できません。\n{e}", parent=self)
-                return []
-            codes = [s.code for s in found]
-            self.status_var.set(f"株価を取得しています… {' '.join(display_code(c) for c in codes)}")
-            self.update()
-            try:
-                gather(codes, on_progress=lambda done, total: None)
-            except (GatherBusy, GatherCancelled):
-                pass  # 次のデータ更新で取る
-            self.listed = load_listed(us=True, rates=True, fx=True, commodities=True, crypto=True)
-            self.search.index = stock_index(self.listed)
-            return codes
-        finally:
-            top.configure(cursor="")
+        self.status_var.set(result.message())
 
     # ---- 銘柄の一覧 ----
 
     def _stock_name(self, code: str) -> str:
-        """銘柄名。銘柄一覧にない銘柄(上場廃止など)は空文字。"""
+        """銘柄名。銘柄一覧にない銘柄は、資産管理の商品名(投資信託など)か空文字(上場廃止など)。"""
         name = self.listed["銘柄名"].get(code, "")
-        return name if isinstance(name, str) else ""
+        return name if isinstance(name, str) and name else self.holding_names.get(code, "")
 
     def _quote(self, code: str) -> tuple[str, str]:
         """保存済みの株価から、最新の終値と前日比の表示を作る。"""
@@ -719,7 +545,10 @@ class WatchlistFrame(ttk.Frame):
         if codes:
             self.status_var.set("")
         elif self.is_holdings:
-            self.status_var.set("保有している日本株がありません。資産管理で取引を登録すると、ここに出ます。")
+            self.status_var.set("保有している銘柄がありません。資産管理で取引を登録すると、ここに出ます。")
+        elif self.is_fixed:
+            self.status_var.set("印を付けた銘柄がありません。一覧・マルチタイムの表示かグループ編集で ♥・▲・▼ を付けると、"
+                                "ここに出ます。")
         else:
             self.status_var.set("「銘柄の追加」欄に銘柄コードまたは銘柄名を入力して、銘柄を登録してください。")
         if self.mode_var.get() in GRID_MODES:
@@ -811,7 +640,13 @@ class WatchlistFrame(ttk.Frame):
         self.saved_mtime = watchlist_mtime()
         self.marks.clear()
         self.marks.update(marks)
-        self.grid_view.update_marks(code)
+        featured = featured_codes(self.marks)
+        self.groups[1]["codes"] = featured  # 注目銘柄(固定のグループ)を作り直す
+        if self.group["name"] == FEATURED_LIST:  # 注目銘柄を見ているときは、出し入れ・並びが変わる
+            selected = self.tree.selection()
+            self._refresh_stocks(select=selected[0] if selected else None)
+        else:
+            self.grid_view.update_marks(code)
 
     def _open_chart_of(self, code: str) -> None:
         """サムネイルの画像・「チャートへ」で、その銘柄を選んで個別の表示(右にチャート)に切り替える。"""

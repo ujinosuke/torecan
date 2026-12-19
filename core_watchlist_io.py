@@ -15,7 +15,7 @@
     - コードだけが並んだ CSV・テキスト(1 行 1 コード、カンマ・タブ・空白区切りでも可。見出し行はあってもなくてもよい)
 コードは 7203・7203.T・AAPL・U_AAPL・^GSPC・USDJPY・USD/JPY・F_USDJPY・BTC/JPY・GC=F の形を受け付ける
 (core_markets.parse_code と、銘柄検索・入力と同じ順で探す。東証 → 米国 → 金利 → FX → コモディティ → 暗号通貨)。
-登録済みの銘柄は重複させない。見つからないコードや読めない行は、行番号と内容を記録して飛ばす(止めない)。
+登録済みの銘柄は重複させない。1 グループ MAX_CODES 銘柄を超える行は、取り込めない行として記録して飛ばす。見つからないコードや読めない行は、行番号と内容を記録して飛ばす(止めない)。
 見つからないコードのうち米国のティッカーの形のもの(unknown_tickers)は、画面で選べば Yahoo で調べて
 米国の追加銘柄(core_user_symbols.py)に登録してから取り込める(fina_watchlist.py)。
 印は足すだけ(CSV で空でも、付いている印は外さない)。上げと下げはどちらか 1 つなので、CSV の向きを優先する。
@@ -36,7 +36,7 @@ from pathlib import Path
 
 from core_markets import parse_code
 from core_watchlist import (
-    FORMAT_VERSION, MARK_NAMES, RESERVED_NAMES, parse_groups, parse_marks, read_watchlist, write_watchlist,
+    FORMAT_VERSION, MARK_NAMES, MAX_CODES, RESERVED_NAMES, parse_groups, parse_marks, read_watchlist, write_watchlist,
 )
 
 EXPORT_COLUMNS = ["グループ", "コード", "銘柄名", "ハート", "上げ", "下げ"]
@@ -227,6 +227,7 @@ def plan_import(items: list[ImportItem], problems: list[ImportProblem], groups: 
     """
     plan = ImportPlan(problems=list(problems))
     current = {g["name"]: set(g["codes"]) for g in groups}
+    over = f"グループの上限({MAX_CODES} 銘柄)を超えるので取り込めません"
     incoming: dict[str, set[str]] = {}  # 印の列がある銘柄 -> CSV で付いている印(複数行あれば合わせる)
     for item in items:
         code = resolve(item.text)
@@ -242,6 +243,9 @@ def plan_import(items: list[ImportItem], problems: list[ImportProblem], groups: 
         added = plan.additions.setdefault(group, [])
         if code in current.get(group, set()) or code in added:
             plan.duplicates += 1
+        elif len(current.get(group, set())) + len(added) >= MAX_CODES:
+            plan.problems.append(ImportProblem(item.line, item.text, over))
+            continue
         else:
             added.append(code)
         if item.marks is not None:
@@ -282,7 +286,8 @@ def apply_import(plan: ImportPlan) -> list[dict]:
         if group is None:
             group = {"name": name, "codes": []}
             groups.append(group)
-        group["codes"].extend(c for c in codes if c not in group["codes"])
+        new = [c for c in codes if c not in group["codes"]]
+        group["codes"].extend(new[:max(MAX_CODES - len(group["codes"]), 0)])  # 確認の間に増えていても上限を守る
     all_marks = parse_marks(data.get("marks"))
     for code, on in plan.marks.items():
         if on:

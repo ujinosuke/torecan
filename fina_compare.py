@@ -48,10 +48,12 @@
 
 銘柄はグループに分けて登録する。グループはウォッチリスト(fina_watchlist.py)と共有で、watchlist.json に保存する
 (どちらで変えても、もう片方に出る。同時に開いているときは、ウィンドウに戻ってきたときに読み直す)。
-一番上の「保有資産(自動)」は固定のグループで、資産管理(asset.json)で今保有している日本株が、
-評価額の大きい順に自動で入る(全証券会社・口座をまとめる。銘柄の追加・削除は資産管理で行う)。
-保有資産のときは、比較表に「保有」の列(保有数・評価額・構成比・含み損益率)も出せる。
-仕様は compare-groups-spec.md。
+一覧の先頭の 2 つは固定のグループ(ウォッチリストと同じ。編集できない。グループの仕様は groups-spec.md)。
+    保有一覧    資産管理(asset.json)で今保有している日本株・米国株・投資信託が、評価額の大きい順に自動で入る
+                (全証券会社・口座をまとめる。銘柄の追加・削除は資産管理で行う)。前の版の名前は「保有資産(自動)」
+    注目銘柄    ♥・▲・▼ の印(ウォッチリスト・グループ編集で付ける)を付けた銘柄が、♥ → ▲ → ▼ の順に自動で入る
+保有一覧のときは、比較表に「保有」の列(保有数・評価額・構成比・含み損益率)も出せる。
+ふつうのグループは 1 つ 102 銘柄まで。銘柄比較のグループの仕様は compare-groups-spec.md。
 
 選んでいるグループと表示の設定は、ルートディレクトリの compare.json に保存し、次回の起動時に自動で読み込む
 (前の版の compare.json にあったグループは、最初に読んだときに watchlist.json に移す)。
@@ -60,11 +62,13 @@
 使い方:
     python fina_compare.py                    # 前回のグループで起動
     python fina_compare.py 7203 7267          # 指定した銘柄を、選んでいるグループに追加して起動
-                                              # (保有資産を選んでいるときは、先頭のふつうのグループに追加)
-    python fina_compare.py --group 保有資産   # グループを選んで起動
+                                              # (固定のグループを選んでいるときは、先頭のふつうのグループに追加)
+    python fina_compare.py --group 保有一覧   # グループを選んで起動(前の版の「保有資産」も受け付ける)
 
 操作:
-    グループ    上の欄で選ぶ。「新規」「名前変更」「削除」で編集する(保有資産は編集できない)
+    グループ    上の欄で選ぶ。「新規」でグループを作る。名前変更・削除・並べ替えは「グループ編集」ボタンの
+                「編集…」の画面で行う(銘柄と印の編集も。固定のグループは編集できない。gui_groupedit.py)。ほかに
+                エクスポート・インポート(ウォッチリストと同じ。gui_groupio.py)
     銘柄の登録  「銘柄の追加」欄に銘柄コードまたは銘柄名の一部を入力すると、候補が出る。
                 上下キーで選んで Enter、または候補をダブルクリックで登録する
     並べ替え    見出しをクリック(もう一度クリックで逆順)。集計の 4 行は常に最後
@@ -120,11 +124,14 @@ from core_gather import BASE_DIR, csv_path_for, load_saved, resolve_code
 from core_markets import JP, RATES, display_code, format_change, format_price, is_rate, market_of
 from core_stocks import load_listed, stock_index
 from core_watchlist import (
-    WATCHLIST_PATH, RESERVED_NAMES, add_codes, create_group, delete_group, load_groups, merge_groups, name_error,
-    move_codes, remove_codes, rename_group, watchlist_mtime,
+    FEATURED_LIST, FIXED_GROUPS, HOLDINGS_LIST, MAX_CODES, WATCHLIST_PATH, RESERVED_NAMES, add_codes, add_codes_counted,
+    create_group, featured_codes, limit_message, load_groups, load_marks, merge_groups, name_error,
+    move_codes, remove_codes, watchlist_mtime,
 )
 from gui_chart import ChartFrame  # gui_chart を読み込むと、matplotlib の日本語フォントも設定される
 from gui_corrmatrix import CorrMatrix, MatrixLabel, correlation_color
+from gui_groupedit import open_group_editor
+from gui_groupio import export_groups, group_edit_button, import_groups
 from gui_help import attach as attach_help, attach_headings
 from gui_menu import MenuAction, bind_tree, popup_stock_menu
 from gui_widgets import SortableTree, StockSearchBox
@@ -197,7 +204,7 @@ QUOTE_METRICS = [*METRICS, *FINANCE_COLUMNS]
 METRIC_KEYS = {**METRICS, **{c: c for c in FINANCE_COLUMNS}, "market_cap": "market_cap"}  # 列 -> metrics の項目
 # テクニカルの列(保存済みの日足から計算する)。集計の 4 行はマイナスも含めて出す。赤い文字は付けない
 TECH_COLUMNS = list(COLUMNS)[len(BASE_COLUMNS) + len(QUOTE_METRICS):]
-# 保有の列(保有資産のグループのときだけ出す)。列の名前 -> (見出し、幅、文字の寄せ方)
+# 保有の列(保有一覧のグループのときだけ出す)。列の名前 -> (見出し、幅、文字の寄せ方)
 HOLDING_COLUMNS = {
     "hold_qty": ("保有数", 80, "e"),
     "hold_value": ("評価額(円)", 110, "e"),
@@ -211,7 +218,7 @@ COLUMN_GROUPS = {
     "returns": ("騰落率", ["ret_1m", "ret_3m", "ret_6m", "ret_1y"]),
     "trend": ("トレンド", ["high52", "low52", "dev25", "dev75", "dev200"]),
     "motion": ("値動き", ["rsi14", "vol20", "vol60", "atr14", "beta", "turnover20"]),
-    "holding": ("保有", list(HOLDING_COLUMNS)),  # 保有資産のグループのときだけ
+    "holding": ("保有", list(HOLDING_COLUMNS)),  # 保有一覧のグループのときだけ
 }
 DEFAULT_GROUPS = ["valuation", "finance", "returns", "trend", "holding"]  # 「値動き」は最初は隠す
 # 列 -> 用語の説明のキー(core_glossary.py。見出しにマウスを乗せると説明が出る)
@@ -227,8 +234,9 @@ COLUMN_TERMS = {
 }
 COLUMN_GROUP_TERMS = {"valuation": "valuation", "returns": "returns", "trend": "trend", "motion": "motion"}
 COLUMNS |= HOLDING_COLUMNS  # 表の列には常に持ち、表示するかは表示する列(displaycolumns)で決める
-HOLDINGS_GROUP = RESERVED_NAMES[0]  # 固定のグループの名前「保有資産」(保存しない)
-HOLDINGS_LABEL = "保有資産(自動)"   # グループの欄での表示
+HOLDINGS_GROUP = HOLDINGS_LIST  # 固定のグループ「保有一覧」(保存しない。ウォッチリストと同じ名前)
+# 前の版の固定のグループの名前(compare.json の selected_group・--group で受け付けて、保有一覧に読み替える)
+OLD_HOLDINGS_NAMES = ("保有資産", "保有資産(自動)")
 LEGACY_GROUP_NAME = "比較リスト"    # 前の版(グループのない版)の銘柄を入れるグループ
 SIGNED_PERCENT = {"ret_1m", "ret_3m", "ret_6m", "ret_1y", "dev25", "dev75", "dev200"}  # +1.23% の形
 PERCENT = {"high52", "low52", "vol20", "vol60", "atr14", *FINANCE_COLUMNS}             # 1.23% の形
@@ -389,9 +397,9 @@ def oku(value: float | None) -> float | None:
     return None if value is None else value / 1e8
 
 
-# ---- 保有資産(資産管理の保有から作る) ----
+# ---- 保有一覧(資産管理の保有から作る) ----
 
-# 保有資産の銘柄(HoldingInfo・load_holdings・asset_mtime)は core_asset_value.py にある
+# 保有一覧の銘柄(HoldingInfo・load_holdings・asset_mtime)は core_asset_value.py にある
 # (ウォッチリストの「保有一覧」と共通)
 
 
@@ -504,8 +512,9 @@ class CompareApp(ttk.Frame):
         self.groups = shared_groups(groups)  # ふつうのグループ(watchlist.json。ウォッチリストと共有)
         self.groups_mtime = watchlist_mtime()
         self.listed = load_listed(us=True, rates=True, fx=True, commodities=True, crypto=True)  # 東証・米国・金利・FX・コモディティ・暗号通貨
-        self.holdings: dict[str, HoldingInfo] = load_holdings()  # 保有資産(資産管理の保有から)
+        self.holdings: dict[str, HoldingInfo] = load_holdings()  # 保有一覧(資産管理の保有から)
         self.holding_codes: list[str] = list(self.holdings)
+        self.featured: list[str] = featured_codes(load_marks())  # 注目銘柄(印を付けた銘柄から)
         self.asset_mtime = asset_mtime()
         self.source = load_settings().fundamentals_source  # 会社指標の計算方法("local"・"yahoo")
         self.funds: dict[str, Fundamentals | None] = {}  # 会社指標のストアから読んだ材料(ストアになければ None)
@@ -540,7 +549,7 @@ class CompareApp(ttk.Frame):
         self.compute_tech(self.codes)
         self.load_funds(self.codes)
         self._refresh_groups()
-        # 資産管理で取引を入れたら、戻ってきたときに保有資産を作り直す。
+        # 資産管理で取引を入れたら、戻ってきたときに保有一覧を作り直す。
         # ウォッチリストでグループや銘柄を変えたら、戻ってきたときに読み直す
         self.winfo_toplevel().bind("<FocusIn>", lambda e: self._reload_holdings_if_changed(), add="+")
         self.winfo_toplevel().bind("<FocusIn>", lambda e: self._reload_groups_if_changed(), add="+")
@@ -550,12 +559,22 @@ class CompareApp(ttk.Frame):
 
     @property
     def is_holdings(self) -> bool:
-        """保有資産(固定のグループ)を選んでいるか。"""
+        """保有一覧(固定のグループ)を選んでいるか。"""
         return self.settings["selected_group"] == HOLDINGS_GROUP
 
     @property
+    def is_fixed(self) -> bool:
+        """固定のグループ(保有一覧・注目銘柄)を選んでいるか。"""
+        return self.settings["selected_group"] in FIXED_GROUPS
+
+    def _fixed_note(self, action: str) -> str:
+        if self.is_holdings:
+            return f"保有一覧の銘柄は、資産管理の保有から自動で作られます({action}は資産管理で行います)。"
+        return f"注目銘柄は、♥・▲・▼ の印を付けた銘柄から自動で作られます({action}はできません)。"
+
+    @property
     def group(self) -> dict | None:
-        """選んでいるふつうのグループ(保有資産のときは None)。"""
+        """選んでいるふつうのグループ(固定のグループのときは None)。"""
         return next((g for g in self.groups if g["name"] == self.settings["selected_group"]), None)
 
     @property
@@ -563,6 +582,8 @@ class CompareApp(ttk.Frame):
         """選んでいるグループの銘柄(比較表・相関・業績・Excel はこの銘柄で作る)。"""
         if self.is_holdings:
             return self.holding_codes
+        if self.settings["selected_group"] == FEATURED_LIST:
+            return self.featured
         group = self.group
         return group["codes"] if group is not None else []
 
@@ -573,37 +594,39 @@ class CompareApp(ttk.Frame):
         self.group_box = ttk.Combobox(bar, state="readonly", width=24)
         self.group_box.pack(side="left", padx=(4, 8))
         self.group_box.bind("<<ComboboxSelected>>", lambda e: self._on_group_selected())
-        self.group_buttons = []
-        for text, command in (("新規", self.new_group), ("名前変更", self.rename_group), ("削除", self.delete_group)):
-            button = ttk.Button(bar, text=text, command=command)
-            button.pack(side="left", padx=(0, 4))
-            self.group_buttons.append(button)
+        # グループの名前変更・削除・並べ替えは「グループ編集」の画面で行う(ここは新規だけ)
+        ttk.Button(bar, text="新規", command=self.new_group).pack(side="left", padx=(0, 4))
+        # グループ編集の画面と、グループの書き出し・取り込み(ウォッチリストと同じ。gui_groupio.py)
+        group_edit_button(bar, on_edit=self.open_editor, on_export=self.export_groups,
+                          on_import=self.import_groups).pack(side="left", padx=(0, 4))
         self.group_note = tk.StringVar()
         ttk.Label(bar, textvariable=self.group_note, style="Muted.TLabel").pack(side="left", padx=(8, 0))
 
     def _group_names(self) -> list[str]:
-        return [HOLDINGS_GROUP, *(g["name"] for g in self.groups)]
+        return [*FIXED_GROUPS, *(g["name"] for g in self.groups)]
 
     def _refresh_groups(self) -> None:
-        """グループの欄と、保有資産のときに使えない操作を、選んでいるグループに合わせる。"""
-        labels = [HOLDINGS_LABEL, *(g["name"] for g in self.groups)]
-        self.group_box.configure(values=labels)
+        """グループの欄と、固定のグループのときに使えない操作を、選んでいるグループに合わせる。"""
+        self.group_box.configure(values=self._group_names())
         self.group_box.current(self._group_names().index(self.settings["selected_group"]))
-        holdings = self.is_holdings
-        for button in self.group_buttons[1:]:  # 名前変更・削除
-            button.configure(state="disabled" if holdings else "normal")
-        self.search.entry.configure(state="disabled" if holdings else "normal")
+        fixed = self.is_fixed
+        self.search.entry.configure(state="disabled" if fixed else "normal")
         for widget in self.search.bar.winfo_children():  # 銘柄の追加欄の「追加」ボタン
             if isinstance(widget, ttk.Button):
-                widget.configure(state="disabled" if holdings else "normal")
+                widget.configure(state="disabled" if fixed else "normal")
         for button in (self.delete_button, *self.move_buttons):
-            button.configure(state="disabled" if holdings else "normal")
-        self.group_note.set(
-            ("資産管理の保有 " + f"{len(self.holding_codes)} 銘柄(評価額の大きい順)。銘柄の追加・削除は資産管理で行います"
-             if self.holding_codes else "資産管理で保有を登録すると、ここに出ます")
-            if holdings else ""
-        )
-        self.table.show_holding_group(holdings)
+            button.configure(state="disabled" if fixed else "normal")
+        if self.is_holdings:
+            note = ("資産管理の保有 " + f"{len(self.holding_codes)} 銘柄(評価額の大きい順)。銘柄の追加・削除は資産管理で行います"
+                    if self.holding_codes else "資産管理で保有を登録すると、ここに出ます")
+        elif fixed:
+            note = (f"印を付けた {len(self.featured)} 銘柄(♥ → ▲ → ▼ の順)。印はウォッチリスト・グループ編集で付け外しします"
+                    if self.featured else "ウォッチリストかグループ編集で ♥・▲・▼ の印を付けると、ここに出ます")
+        else:
+            group = self.group
+            note = f"{len(group['codes'])} / {MAX_CODES} 銘柄" if group is not None else ""
+        self.group_note.set(note)
+        self.table.show_holding_group(self.is_holdings)
 
     def _on_group_selected(self) -> None:
         self.group_box.selection_clear()
@@ -653,32 +676,6 @@ class CompareApp(ttk.Frame):
         if name and self._apply(create_group, name):
             self.select_group(name)
 
-    def rename_group(self) -> None:
-        group = self.group
-        if group is None:
-            return
-        name = self._ask_group_name("グループの名前変更", group["name"])
-        if name and self._apply(rename_group, group["name"], name):
-            self.settings["selected_group"] = name if name in self._group_names() else HOLDINGS_GROUP
-            self._refresh_groups()
-            self.save()
-            self.refresh()
-
-    def delete_group(self) -> None:
-        """選んでいるグループを消す(ウォッチリストからも消える)。最後の 1 つを消したときは、空のグループを作り直す。"""
-        group = self.group
-        if group is None:
-            return
-        message = f"グループ「{group['name']}」を削除しますか?(ウォッチリストからも消えます)"
-        if group["codes"]:
-            message = (f"グループ「{group['name']}」と、登録されている {len(group['codes'])} 銘柄を削除しますか?"
-                       "(ウォッチリストからも消えます)")
-        if not messagebox.askyesno(APP_NAME, message, parent=self):
-            return
-        index = self.groups.index(group)
-        if self._apply(delete_group, group["name"]):
-            self.select_group(self.groups[min(index, len(self.groups) - 1)]["name"] if self.groups else HOLDINGS_GROUP)
-
     def _reload_groups_if_changed(self) -> None:
         """ウォッチリストなどが watchlist.json を変えていたら、グループを読み直して表示し直す。"""
         mtime = watchlist_mtime()
@@ -689,11 +686,13 @@ class CompareApp(ttk.Frame):
         except (OSError, ValueError):
             return  # 読めないときは、今の表示のまま(次に戻ってきたときにもう一度試す)
         self.groups_mtime = mtime
-        if groups == self.groups:
+        featured = featured_codes(load_marks())  # 印が変わっていれば、注目銘柄も作り直す
+        if groups == self.groups and featured == self.featured:
             return
+        self.featured[:] = featured
         index = next((i for i, g in enumerate(self.groups) if g is self.group), 0)
         self.groups = groups
-        if not self.is_holdings and self.group is None:  # 選んでいたグループが消えた・名前が変わった
+        if not self.is_fixed and self.group is None:  # 選んでいたグループが消えた・名前が変わった
             self.settings["selected_group"] = groups[min(index, len(groups) - 1)]["name"] if groups else HOLDINGS_GROUP
             self.table.sort_column, self.table.sort_reverse = None, False
             self.save()
@@ -702,8 +701,37 @@ class CompareApp(ttk.Frame):
         self._refresh_groups()
         self.refresh()
 
+    def open_editor(self) -> None:
+        """グループ編集の画面(gui_groupedit.py)を開く。変えたら、その場で読み直して表示し直す。"""
+        open_group_editor(self, self.listed, holdings=lambda: self.holding_codes, names=self.stock_name,
+                          on_change=self._reload_groups_if_changed, select=self.settings["selected_group"])
+
+    def export_groups(self, all_groups: bool) -> None:
+        """選んでいるグループ(all_groups なら固定のグループを除く全グループ)を CSV に書き出す。"""
+        if not all_groups and self.is_fixed:
+            self.status_var.set(f"{self.settings['selected_group']}は自動で作られる固定のグループなので、エクスポートしません。")
+            return
+        groups = self.groups if all_groups else [self.group]
+        message = export_groups(self, APP_NAME, groups, load_marks(), self.stock_name, all_groups)
+        if message:
+            self.status_var.set(message)
+
+    def import_groups(self) -> None:
+        """CSV・テキストのコードを、グループに取り込む(ウォッチリストと同じ。取り込む前に確認を出す)。"""
+        default = self.group["name"] if self.group is not None else (self.groups[0]["name"] if self.groups else "")
+        result = import_groups(self, APP_NAME, self.listed, self.groups, load_marks(), default, self.status_var.set)
+        if result is None:
+            return
+        if result.listed is not None:  # 米国の追加銘柄を登録したので、検索の候補を読み直す
+            self.listed = result.listed
+            self.search.index = stock_index(self.listed)
+        self._reload_groups_if_changed()
+        if result.target:
+            self.select_group(result.target)
+        self.status_var.set(result.message())
+
     def _reload_holdings_if_changed(self) -> None:
-        """asset.json が変わっていたら、保有資産を作り直す(資産管理で取引を入れたとき)。"""
+        """asset.json が変わっていたら、保有一覧を作り直す(資産管理で取引を入れたとき)。"""
         mtime = asset_mtime()
         if mtime == self.asset_mtime:
             return
@@ -744,8 +772,12 @@ class CompareApp(ttk.Frame):
     # ---- 銘柄 ----
 
     def stock_name(self, code: str) -> str:
+        """銘柄名。銘柄一覧にない銘柄は、資産管理の商品名(投資信託など)か空文字。"""
         name = self.listed["銘柄名"].get(code)
-        return name if isinstance(name, str) else ""
+        if isinstance(name, str) and name:
+            return name
+        holding = self.holdings.get(code)
+        return holding.name if holding is not None else ""
 
     def stock_market(self, code: str) -> str:
         market = self.listed["市場・商品区分"].get(code)
@@ -753,11 +785,15 @@ class CompareApp(ttk.Frame):
 
     def add_stock(self, code: str) -> None:
         """銘柄を選んでいるグループに加えて指標を取得する。登録済みなら比較表で選ぶだけ。"""
-        if self.is_holdings:
-            self.status_var.set("保有資産のグループの銘柄は、資産管理の保有から自動で作られます(追加は資産管理で行います)。")
+        if self.is_fixed:
+            self.status_var.set(self._fixed_note("追加"))
             return
         if code not in self.codes:
-            if not self._apply(add_codes, self.group["name"], [code]):
+            counted: list[tuple[int, int]] = []
+            if not self._apply(lambda: counted.append(add_codes_counted(self.group["name"], [code]))):
+                return
+            if counted and counted[0][1]:  # 上限(102 銘柄)で足せなかった
+                self.status_var.set(limit_message(self.group["name"], counted[0][1]))
                 return
             self.compute_tech([code])
             self.load_funds([code])
@@ -765,9 +801,9 @@ class CompareApp(ttk.Frame):
         self.table.select(code)
 
     def remove_selected(self) -> None:
-        """比較表で選んでいる銘柄を外す(集計の行は外せない。保有資産のグループでは外せない)。"""
-        if self.is_holdings:
-            self.status_var.set("保有資産のグループの銘柄は、資産管理の保有から自動で作られます(削除は資産管理で行います)。")
+        """比較表で選んでいる銘柄を外す(集計の行は外せない。保有一覧のグループでは外せない)。"""
+        if self.is_fixed:
+            self.status_var.set(self._fixed_note("削除"))
             return
         removed = {iid for iid in self.table.tree.selection() if iid in self.codes}
         if not removed:
@@ -782,8 +818,8 @@ class CompareApp(ttk.Frame):
         登録順は watchlist.json に保存する(ウォッチリストの並びも変わる)。
         見出しで並べ替えているときは、登録順の表示に戻してから動かす。
         """
-        if self.is_holdings:
-            self.status_var.set("保有資産のグループは、評価額の大きい順に並びます(上下には動かせません)。")
+        if self.is_fixed:
+            self.status_var.set(self._fixed_note("並べ替え"))
             return
         moving = [iid for iid in self.table.tree.selection() if iid in self.codes]
         if not moving:
@@ -1023,7 +1059,8 @@ class CompareApp(ttk.Frame):
 
     def refresh_status(self) -> None:
         if not self.codes:
-            self.status_var.set("資産管理で保有を登録すると、保有資産のグループに出ます。" if self.is_holdings else
+            self.status_var.set("資産管理で保有を登録すると、保有一覧のグループに出ます。" if self.is_holdings else
+                                "ウォッチリストかグループ編集で ♥・▲・▼ の印を付けると、注目銘柄に出ます。" if self.is_fixed else
                                 "「銘柄の追加」欄に銘柄コードまたは銘柄名を入力して、比べる銘柄を登録してください。")
             return
         lines = []
@@ -1144,7 +1181,7 @@ class TableView(ttk.Frame):
         ttk.Label(bar, text="表示する列:").pack(side="left")
         self.group_vars = {}
         self.group_checks = {}
-        self.holding_group = False  # 保有資産のグループを表示しているか(保有の列を出せる)
+        self.holding_group = False  # 保有一覧のグループを表示しているか(保有の列を出せる)
         for name, (label, _columns) in COLUMN_GROUPS.items():
             var = tk.BooleanVar(value=name in app.settings["column_groups"])
             check = ttk.Checkbutton(bar, text=label, variable=var, command=self._on_groups_changed)
@@ -1209,7 +1246,7 @@ class TableView(ttk.Frame):
     # ---- 列のグループ ----
 
     def visible_columns(self) -> list[str]:
-        """表示する列。保有の列は、保有資産のグループのときだけ、銘柄の基本の列のすぐ右に出す。"""
+        """表示する列。保有の列は、保有一覧のグループのときだけ、銘柄の基本の列のすぐ右に出す。"""
         columns = list(BASE_COLUMNS)
         if self.holding_group and self.group_vars["holding"].get():
             columns += list(HOLDING_COLUMNS)
@@ -1219,7 +1256,7 @@ class TableView(ttk.Frame):
         return columns
 
     def show_holding_group(self, holdings: bool) -> None:
-        """保有資産のグループかどうかに合わせて、「保有」のチェックと保有の列を出し入れする。"""
+        """保有一覧のグループかどうかに合わせて、「保有」のチェックと保有の列を出し入れする。"""
         self.holding_group = holdings
         check = self.group_checks["holding"]
         if holdings:
@@ -1326,7 +1363,7 @@ class TableView(ttk.Frame):
     def colored_cells(self) -> list[tuple[str, str, str]]:
         """文字に色を付けるセル (銘柄コード, 列の名前, 色)。
 
-        バリュエーションの列の一番高い値は赤。保有資産の含み損益率は、全体設定の色の決まりの利益・損失の色。
+        バリュエーションの列の一番高い値は赤。保有一覧の含み損益率は、全体設定の色の決まりの利益・損失の色。
         """
         cells = [(code, column, "#d00000") for code, column in self.highest_cells()]
         if self.holding_group:
@@ -1411,7 +1448,7 @@ class TableView(ttk.Frame):
         """比較表の右クリック。対象は選んでいる銘柄(複数可)、チャートは右クリックした行。"""
         app = self.app
         selected = [i for i in self.tree.selection() if i in app.codes]
-        editable = bool(selected) and not app.is_holdings  # 保有資産のグループは並びも銘柄も変えられない
+        editable = bool(selected) and not app.is_fixed  # 固定のグループは並びも銘柄も変えられない
         app.popup_menu(self.tree, event, selected, open_chart=lambda: app.open_chart(iid), actions=[
             MenuAction("上へ", lambda: app.move_selected(-1), enabled=editable),
             MenuAction("下へ", lambda: app.move_selected(1), enabled=editable),
@@ -1956,7 +1993,7 @@ class ExcelWriter:
     def _table(self, sheet):
         app = self.app
         sheet.title = "比較表"
-        # 保有の列は、保有資産のグループのときだけ(銘柄の基本の列のすぐ右)
+        # 保有の列は、保有一覧のグループのときだけ(銘柄の基本の列のすぐ右)
         columns = list(BASE_COLUMNS) + (list(HOLDING_COLUMNS) if app.is_holdings else []) + [
             c for c in COLUMNS if c not in BASE_COLUMNS and c not in HOLDING_COLUMNS]
         extras = list(EXCEL_EXTRAS)
@@ -2131,7 +2168,7 @@ class ExcelWriter:
         lines = [
             ("出力した日時", f"{self.now:%Y-%m-%d %H:%M}"),
             ("ベンチマーク", benchmark_label(app.benchmark)),
-            ("グループ", app.settings["selected_group"] + ("(資産管理の保有から自動)" if app.is_holdings else "")),
+            ("グループ", app.settings["selected_group"] + ("(資産管理の保有から自動)" if app.is_holdings else "(印から自動)" if app.is_fixed else "")),
             ("銘柄数", len(app.codes)),
             ("会社指標の計算方法", FUNDAMENTALS_SOURCES[app.source]),
         ]
@@ -2183,16 +2220,18 @@ def main() -> int:
             write_compare(settings)  # 移したので、compare.json からはグループを消す
         args = sys.argv[1:]
         names = [g["name"] for g in shared_groups(groups)]
-        if "--group" in args[:-1]:  # グループを選んで起動する(python fina_compare.py --group 保有資産)
+        if "--group" in args[:-1]:  # グループを選んで起動する(python fina_compare.py --group 保有一覧)
             index = args.index("--group")
             name = args[index + 1]
-            if name in (HOLDINGS_GROUP, HOLDINGS_LABEL, *names):
-                settings["selected_group"] = HOLDINGS_GROUP if name == HOLDINGS_LABEL else name
+            if name in (*FIXED_GROUPS, *OLD_HOLDINGS_NAMES, *names):
+                settings["selected_group"] = name
             args = args[:index] + args[index + 2:]
-        if settings["selected_group"] not in (HOLDINGS_GROUP, *names):
+        if settings["selected_group"] in OLD_HOLDINGS_NAMES:  # 前の版の名前(保有資産)は、保有一覧に読み替える
+            settings["selected_group"] = HOLDINGS_GROUP
+        if settings["selected_group"] not in (*FIXED_GROUPS, *names):
             settings["selected_group"] = names[0] if names else HOLDINGS_GROUP
         added = [resolve_code(code) for code in args]  # 7203・U_AAPL・^GSPC・AAPL などの形
-        if added and names:  # 選んでいるグループ(保有資産のときは先頭のふつうのグループ)に追加する
+        if added and names:  # 選んでいるグループ(固定のグループのときは先頭のふつうのグループ)に追加する
             target = settings["selected_group"] if settings["selected_group"] in names else names[0]
             add_codes(target, added)
             groups = load_groups()

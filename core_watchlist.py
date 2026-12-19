@@ -11,13 +11,17 @@ update_groups()(とそれを使う関数)で、毎回ファイルを読み直し
      "groups": [{"name": "ウォッチリスト", "codes": ["7203", "6758"]}, ...],
      "selected": {"group": "ウォッチリスト", "code": "7203"},
      "marks": {"7203": ["heart", "up"], ...}}
-marks はウォッチリストのサムネイルで付けた印(銘柄ごと。どのグループでも同じ。heart / up / down)。
+marks はウォッチリストのサムネイルとグループ編集で付けた印(銘柄ごと。どのグループでも同じ。
+♥ heart お気に入り / ▲ up 上がる見立て / ▼ down 下がる見立て。like はスクリーニングなどで使う予定で、今は出さない)。
+♥・▲・▼ を付けた銘柄は、固定のグループ「注目銘柄」に入る(featured_codes)。
+固定のグループ(保有一覧・注目銘柄)は保存しない。ふつうのグループは 1 つ MAX_CODES 銘柄まで。
+仕様は groups-spec.md。
 後から足した項目で、ないファイルも読める。印のない銘柄は書かない。
 どの関数も、知らない項目(marks など)はファイルにそのまま残す(fina_compare など、印を使わない
 プログラムがグループを変えても、印は消えない)。
 
 使い方(他のプログラムから):
-    added = add_codes("ウォッチリスト", ["7203", "6758"])
+    added = add_codes("ウォッチリスト", ["7203", "6758"])   # 1 グループ MAX_CODES 銘柄まで
     codes = watched_codes()
     groups = rename_group("半導体", "半導体・製造装置")
 """
@@ -30,10 +34,15 @@ from core_gather import BASE_DIR
 WATCHLIST_PATH = BASE_DIR / "watchlist.json"
 FORMAT_VERSION = 1
 DEFAULT_GROUP = "ウォッチリスト"  # グループが 1 つもないときに作るグループの名前
-HOLDINGS_LIST = "保有一覧"         # ウォッチリストの固定のグループ(資産管理の保有から自動で作る。保存しない)
-# 固定のグループの名前(ここでは作れない)。先頭は銘柄比較の「保有資産」(fina_compare.py が RESERVED_NAMES[0] を使う)
-RESERVED_NAMES = ("保有資産", HOLDINGS_LIST)
+HOLDINGS_LIST = "保有一覧"         # 固定のグループ(資産管理の保有から自動で作る。保存しない)
+FEATURED_LIST = "注目銘柄"         # 固定のグループ(♥・▲・▼ の印を付けた銘柄から自動で作る。保存しない)
+FIXED_GROUPS = (HOLDINGS_LIST, FEATURED_LIST)  # 固定のグループ(一覧の先頭にこの順で置く。編集できない)
+# 使えないグループの名前。「保有資産」は前の版の銘柄比較の固定のグループの名前(取り違えないよう、今も使えなくする)
+RESERVED_NAMES = (*FIXED_GROUPS, "保有資産")
+MAX_CODES = 102  # 1 グループに登録できる銘柄の数の上限(6 の倍数。固定のグループは除く)
 MARK_NAMES = ("heart", "like", "up", "down")  # 保存できる印の名前(gui_thumbgrid.MARKS と同じ)
+# 注目銘柄に入れる印(この順に並べる)。like はスクリーニングなどで使う予定の印で、注目銘柄には入れない
+FEATURED_MARKS = ("heart", "up", "down")
 
 
 def read_watchlist() -> dict:
@@ -123,8 +132,10 @@ def name_error(name: str, groups: list[dict]) -> str | None:
     """グループの名前に使えないときは、その理由。使えるときは None。"""
     if not name:
         return "グループの名前を入れてください。"
+    if name in FIXED_GROUPS:
+        return f"「{name}」は固定のグループ(保有一覧・注目銘柄)の名前なので、使えません。"
     if name in RESERVED_NAMES:
-        return f"「{name}」は固定のグループ(保有から自動で作るグループ)の名前なので、使えません。"
+        return f"「{name}」は前の版の固定のグループの名前(今の保有一覧)なので、使えません。"
     if any(g["name"] == name for g in groups):
         return f"「{name}」という名前のグループは、すでにあります。"
     return None
@@ -163,19 +174,46 @@ def delete_group(name: str) -> list[dict]:
 def add_codes(group_name: str, codes: list[str]) -> int:
     """指定のグループ(なければ作る)に銘柄を足して保存する。足した数を返す(登録済みの銘柄は数えない)。
 
+    上限(MAX_CODES)を超える分は足さない(足せなかった数は add_codes_counted で分かる)。
     ファイルが壊れているときは ValueError、読み書きできないときは OSError。
     """
-    added = []
+    return add_codes_counted(group_name, codes)[0]
+
+
+def add_codes_counted(group_name: str, codes: list[str]) -> tuple[int, int]:
+    """add_codes と同じ。(足した数, 上限で足せなかった数) を返す。"""
+    added, over = [], []
 
     def change(groups):
         group = _find(groups, group_name)
         if group is None:
             group = {"name": group_name, "codes": []}
             groups.append(group)
-        added.extend(c for c in dict.fromkeys(codes) if c not in group["codes"])
+        new = [c for c in dict.fromkeys(codes) if c not in group["codes"]]
+        room = max(MAX_CODES - len(group["codes"]), 0)
+        added.extend(new[:room])
+        over.extend(new[room:])
         group["codes"].extend(added)
     update_groups(change)
-    return len(added)
+    return len(added), len(over)
+
+
+def limit_message(group_name: str, over: int) -> str:
+    """上限で足せなかったときの案内。"""
+    return f"グループ「{group_name}」は {MAX_CODES} 銘柄までなので、{over} 銘柄は追加しませんでした。"
+
+
+def move_group(name: str, step: int) -> list[dict]:
+    """グループを、一覧の中で上(step=-1)または下(step=1)に動かす(端では動かさない)。"""
+    def change(groups):
+        group = _find(groups, name)
+        if group is None:
+            return
+        i = groups.index(group)
+        j = i + step
+        if 0 <= j < len(groups):
+            groups[i], groups[j] = groups[j], groups[i]
+    return update_groups(change)
 
 
 def remove_codes(group_name: str, codes) -> list[dict]:
@@ -226,9 +264,10 @@ def merge_groups(incoming: list[dict]) -> list[dict]:
                 continue
             group = _find(groups, new["name"])
             if group is None:
-                groups.append({"name": new["name"], "codes": list(new["codes"])})
-            else:
-                group["codes"].extend(c for c in new["codes"] if c not in group["codes"])
+                group = {"name": new["name"], "codes": []}
+                groups.append(group)
+            new_codes = [c for c in dict.fromkeys(new["codes"]) if c not in group["codes"]]
+            group["codes"].extend(new_codes[:max(MAX_CODES - len(group["codes"]), 0)])  # 上限を超える分は移さない
     return update_groups(change)
 
 
@@ -278,6 +317,14 @@ def set_marks(code: str, marks: set[str]) -> dict[str, set[str]]:
     data["marks"] = {c: [m for m in MARK_NAMES if m in names] for c, names in all_marks.items()}
     write_watchlist(data)
     return all_marks
+
+
+def featured_codes(marks: dict[str, set[str]]) -> list[str]:
+    """注目銘柄(固定のグループ)の銘柄。♥ → ▲ → ▼ の順に、それぞれコードの順(重複なし。like は入れない)。"""
+    codes: list[str] = []
+    for mark in FEATURED_MARKS:
+        codes += sorted(c for c, on in marks.items() if mark in on and c not in codes)
+    return codes
 
 
 def watched_codes() -> list[str]:

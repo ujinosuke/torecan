@@ -84,7 +84,7 @@ from core_strategies import (
     RuleStrategy, SectorRule, all_strategies, load_user_presets, oku_text, save_user_presets,
 )
 from core_thumbnails import current_style
-from core_watchlist import WATCHLIST_PATH, add_codes
+from core_watchlist import WATCHLIST_PATH, add_codes_counted, limit_message
 from gui_chart import ChartFrame
 from gui_conditionset import ConditionSetEditor, ask_sector_rule
 from gui_theme import PAD, apply_theme
@@ -836,13 +836,14 @@ class ScreeningFrame(ttk.Frame):
         if group is None:
             return
         try:
-            add_codes(group, codes)
+            _added, over = add_codes_counted(group, codes)
             open_compare(group)
         except (OSError, ValueError) as e:
             messagebox.showerror("fina_screening", f"{WATCHLIST_PATH.name} に保存できないか、銘柄比較を開けません。\n{e}",
                                  parent=self)
             return
-        self.status_var.set(f"「{group}」に {len(codes)} 銘柄を入れて、銘柄比較を開きました。")
+        self.status_var.set(f"「{group}」に {len(codes) - over} 銘柄を入れて、銘柄比較を開きました。"
+                            + (limit_message(group, over) if over else ""))
 
     def _on_select(self):
         selected = self.tree.selection()

@@ -25,6 +25,7 @@ from core_asset import (
     Snapshot, Trade, build_ledger,
 )
 from core_gather import csv_path_for, load_saved
+from core_markets import US_PREFIX
 
 
 @dataclass(frozen=True)
@@ -429,15 +430,20 @@ def rebuild_history(
     return pd.DataFrame({"value": values, "cost": costs}, index=index)
 
 
-# ---- 保有している日本株(銘柄比較の「保有資産」・ウォッチリストの「保有一覧」) ----
+# ---- 保有している銘柄(固定のグループ「保有一覧」。ウォッチリストと銘柄比較) ----
+
+# 保有一覧に入れる資産クラス(FX・オプションは銘柄として並べられないので入れない)
+HOLDING_CLASSES = (AssetClass.JP_STOCK, AssetClass.US_STOCK, AssetClass.FUND)
+
 
 @dataclass(frozen=True)
 class HoldingInfo:
-    """保有している日本株の 1 銘柄(全証券会社・口座の合計)。銘柄比較の「保有資産」・ウォッチリストの「保有一覧」で使う。"""
+    """保有している 1 銘柄(全証券会社・口座の合計)。固定のグループ「保有一覧」で使う。"""
     quantity: float
-    value: float | None    # 評価額(円)。株価データがなければ None
+    value: float | None    # 評価額(円)。株価データがない・評価が未対応(米国株・投資信託)なら None
     cost: float            # 取得原価(円)
     weight: float | None   # 構成比(%)
+    name: str = ""         # 資産管理の商品名(銘柄一覧にない投資信託などの名前に使う)
 
     @property
     def unrealized_pct(self) -> float | None:
@@ -446,27 +452,38 @@ class HoldingInfo:
         return (self.value - self.cost) / self.cost * 100
 
 
+def holding_code(instrument: Instrument) -> str:
+    """保有の商品を、ToreCan の銘柄キーにする(日本株 7203、米国株 U_AAPL、投資信託は資産管理のコードのまま)。"""
+    code = instrument.code
+    if instrument.asset_class == AssetClass.US_STOCK and not code.startswith(US_PREFIX):
+        return US_PREFIX + code.upper()
+    return code
+
+
 def load_holdings() -> dict[str, HoldingInfo]:
-    """asset.json から、今保有している日本株を評価額の大きい順に返す(コード -> 保有)。なければ空。"""
+    """asset.json から、今保有している日本株・米国株・投資信託を返す(コード -> 保有)。なければ空。
+
+    並びは評価額の大きい順。評価額の出ない銘柄(米国株・投資信託は評価が未対応)は、取得原価の大きい順に後ろへ。
+    """
     store = AssetStore(ASSET_PATH)
     try:
         store.load()
     except (OSError, ValueError):
         return {}
     ledger = build_ledger(store.trades, store.instruments)
-    merged: dict[str, list] = {}  # コード -> [保有数、評価額(None あり)、取得原価]
+    merged: dict[str, list] = {}  # コード -> [保有数、評価額(None あり)、取得原価、名前]
     for v in value_all(ledger, store.instruments, PriceBook()):
-        if v.instrument.asset_class != AssetClass.JP_STOCK or v.holding.quantity <= 0:
+        if v.instrument.asset_class not in HOLDING_CLASSES or v.holding.quantity <= 0:
             continue
-        item = merged.setdefault(v.instrument.code, [0.0, 0.0, 0.0])
+        item = merged.setdefault(holding_code(v.instrument), [0.0, 0.0, 0.0, v.instrument.name])
         item[0] += v.holding.quantity
         item[1] = None if item[1] is None or v.value_jpy is None else item[1] + v.value_jpy
         item[2] += v.cost_jpy
-    total = sum(value for _, value, _ in merged.values() if value is not None)
-    ordered = sorted(merged.items(), key=lambda kv: -(kv[1][1] or 0))
+    total = sum(item[1] for item in merged.values() if item[1] is not None)
+    ordered = sorted(merged.items(), key=lambda kv: (kv[1][1] is None, -(kv[1][1] or 0), -kv[1][2]))
     return {
-        code: HoldingInfo(quantity, value, cost, value / total * 100 if value is not None and total else None)
-        for code, (quantity, value, cost) in ordered
+        code: HoldingInfo(quantity, value, cost, value / total * 100 if value is not None and total else None, name)
+        for code, (quantity, value, cost, name) in ordered
     }
 
 

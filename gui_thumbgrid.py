@@ -39,10 +39,10 @@ from gui_theme import BORDER, CARD, DISABLED, PAD, TEXT_MUTED, fonts
 
 # 印の名前 -> (記号, 説明)。並びはボタンの並び
 MARKS = {
-    "heart": ("♥", "ハート(本命)"),
-    "like": ("✔", "いいね(悪くない)"),
-    "up": ("▲", "上げ(上がりそう)"),
-    "down": ("▼", "下げ(下がりそう)"),
+    "heart": ("♥", "ハート(お気に入り)"),
+    "like": ("✔", "いいね(悪くない。スクリーニングなどで使う)"),
+    "up": ("▲", "上げ(上がる見立て)"),
+    "down": ("▼", "下げ(下がる見立て)"),
 }
 HEART_COLOR = "#e91e63"
 LIKE_COLOR = "#f59e0b"
@@ -417,6 +417,8 @@ class ThumbnailGrid(ttk.Frame):
 
     def _see(self, widget: tk.Misc) -> None:
         """widget が見える位置までスクロールする。"""
+        if not widget.winfo_exists():  # 待っている間に並べ直した(印を変えて注目銘柄を作り直したときなど)
+            return
         total = self.inner.winfo_height()
         if total <= 0:
             return
