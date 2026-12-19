@@ -8,6 +8,7 @@ fina_screening.py の条件パネルで使う(将来は fina_bktest.py のスト
     ask_condition_row   条件 1 行を選ぶ・直す小さなダイアログ。
                         パラメータの入力欄は、コンディションの Param の宣言から作る
     ask_fundamental_row 財務条件 1 行(指標・以上/以下・値)を選ぶ・直す小さなダイアログ
+    ask_sector_rule     業種の条件(市場の区分から選ぶ・のみ/除く)を選ぶ・直す小さなダイアログ
 """
 
 import tkinter as tk
@@ -15,7 +16,10 @@ from collections.abc import Callable
 from tkinter import messagebox, ttk
 
 from core_condition import CONDITION_TYPES
-from core_strategies import FUNDAMENTAL_BOUNDS, FUNDAMENTAL_METRICS, ConditionRow, FundamentalRow
+from core_strategies import (
+    FUNDAMENTAL_BOUNDS, FUNDAMENTAL_METRICS, SECTOR_GROUPS, SECTOR_MARKET_NAMES, SECTOR_MODES, ConditionRow,
+    FundamentalRow, SectorRule, sector_keys, sector_label,
+)
 from gui_help import attach as attach_help
 from gui_theme import PAD
 
@@ -105,6 +109,10 @@ def ask_condition_row(parent, title: str, row: ConditionRow | None = None,
     return result[0] if result else None
 
 
+# 財務条件のダイアログで、値の後ろに出す単位(時価総額の「億」は通貨も添える)
+UNIT_HINTS = {"億": "億円(米国株は億ドル)"}
+
+
 def ask_fundamental_row(parent, title: str, row: FundamentalRow | None = None) -> FundamentalRow | None:
     """財務条件 1 行を入力してもらう。row を渡すとその内容で始める。取り消しなら None。"""
     window = tk.Toplevel(parent)
@@ -120,7 +128,7 @@ def ask_fundamental_row(parent, title: str, row: FundamentalRow | None = None) -
     metric_var = tk.StringVar(value=FUNDAMENTAL_METRICS[metric][0])
     value_var = tk.StringVar(value=f"{row.value:g}" if row else "")
     bound_var = tk.StringVar(value=FUNDAMENTAL_BOUNDS[row.bound if row else FUNDAMENTAL_METRICS[metric][2]])
-    unit_var = tk.StringVar(value=FUNDAMENTAL_METRICS[metric][1])
+    unit_var = tk.StringVar(value=UNIT_HINTS.get(FUNDAMENTAL_METRICS[metric][1], FUNDAMENTAL_METRICS[metric][1]))
 
     ttk.Label(frame, text="指標").grid(row=0, column=0, sticky="w", pady=(0, 4))
     metric_box = ttk.Combobox(frame, textvariable=metric_var, values=list(names), state="readonly", width=22)
@@ -138,7 +146,7 @@ def ask_fundamental_row(parent, title: str, row: FundamentalRow | None = None) -
     def on_metric(_event=None):
         """指標を変えたら、単位と、その指標のふつうの向き(PER は以下、ROE は以上など)にする。"""
         spec = FUNDAMENTAL_METRICS[names[metric_var.get()]]
-        unit_var.set(spec[1])
+        unit_var.set(UNIT_HINTS.get(spec[1], spec[1]))
         bound_var.set(FUNDAMENTAL_BOUNDS[spec[2]])
 
     metric_box.bind("<<ComboboxSelected>>", on_metric)
@@ -147,7 +155,7 @@ def ask_fundamental_row(parent, title: str, row: FundamentalRow | None = None) -
     def accept(_event=None):
         text = value_var.get().strip()
         try:
-            result.append(FundamentalRow(names[metric_var.get()], bounds[bound_var.get()], float(text)))
+            result.append(FundamentalRow(names[metric_var.get()], bounds[bound_var.get()], float(text.replace(",", ""))))
         except ValueError:
             messagebox.showerror(title, f"値は数で入力してください: {text}", parent=window)
             return
@@ -163,6 +171,75 @@ def ask_fundamental_row(parent, title: str, row: FundamentalRow | None = None) -
     window.grab_set()
     window.wait_window()
     return result[0] if result else None
+
+
+def ask_sector_rule(parent, market: str, rule: SectorRule | None = None) -> tuple[bool, SectorRule | None]:
+    """業種の条件を選んでもらう(market は SECTOR_JP・SECTOR_US。その市場の区分を並べる)。
+
+    返り値は (決めたか, 条件)。「条件なし」を選ぶと (True, None)、取り消しなら (False, rule)。
+    """
+    window = tk.Toplevel(parent)
+    window.title(f"業種の条件({SECTOR_MARKET_NAMES[market]})")
+    window.transient(parent.winfo_toplevel())
+    window.resizable(False, False)
+    frame = ttk.Frame(window, padding=12)
+    frame.pack(fill="both", expand=True)
+
+    if rule is not None and rule.market != market:
+        rule = None
+    mode_var = tk.StringVar(value=rule.mode if rule else "include")
+    modes = ttk.Frame(frame)
+    modes.pack(side="top", fill="x")
+    for key, text in SECTOR_MODES.items():
+        ttk.Radiobutton(modes, text=f"選んだ業種{text}", value=key, variable=mode_var).pack(side="left", padx=(0, 12))
+
+    keys = sector_keys(market)
+    chosen = set(rule.sectors) if rule else set()
+    variables = {key: tk.BooleanVar(value=key in chosen) for key in keys}
+    grid = ttk.Frame(frame)
+    grid.pack(side="top", fill="x", pady=(PAD, 0))
+    rows = (len(keys) + 2) // 3 if len(keys) > 12 else (len(keys) + 1) // 2  # 東証は 3 列、米国は 2 列
+    for n, key in enumerate(keys):
+        ttk.Checkbutton(grid, text=sector_label(market, key), variable=variables[key]).grid(
+            row=n % rows, column=n // rows, sticky="w", padx=(0, 12), pady=1)
+
+    quick = ttk.Frame(frame)
+    quick.pack(side="top", fill="x", pady=(PAD, 0))
+
+    def set_all(value: bool):
+        for var in variables.values():
+            var.set(value)
+
+    ttk.Button(quick, text="すべて外す", command=lambda: set_all(False)).pack(side="left")
+    for group, members in SECTOR_GROUPS[market].items():  # 金融 4 業種などを、まとめてチェックする
+        ttk.Button(quick, text=f"{group}を選ぶ",
+                   command=lambda m=members: [variables[k].set(True) for k in m]).pack(side="left", padx=(4, 0))
+
+    result: list[tuple[bool, SectorRule | None]] = []
+
+    def accept(_event=None):
+        picked = tuple(k for k in keys if variables[k].get())
+        if not picked:
+            messagebox.showerror(window.title(), "業種を 1 つ以上選んでください(業種を問わないなら「条件なし」)。",
+                                 parent=window)
+            return
+        result.append((True, SectorRule(market, mode_var.get(), picked)))
+        window.destroy()
+
+    def clear():
+        result.append((True, None))
+        window.destroy()
+
+    buttons = ttk.Frame(frame)
+    buttons.pack(side="top", fill="x", pady=(12, 0))
+    ttk.Button(buttons, text="条件なし", command=clear).pack(side="left")
+    ttk.Button(buttons, text="取消", command=window.destroy).pack(side="right")
+    ttk.Button(buttons, text="OK", style="Accent.TButton", command=accept).pack(side="right", padx=(0, 4))
+    window.bind("<Return>", accept)
+    window.bind("<Escape>", lambda e: window.destroy())
+    window.grab_set()
+    window.wait_window()
+    return result[0] if result else (False, rule)
 
 
 class ConditionSetEditor(ttk.Frame):

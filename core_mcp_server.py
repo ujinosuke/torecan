@@ -42,6 +42,7 @@ import contextlib
 import functools
 import json
 import logging
+import math
 import re
 import sys
 import unicodedata
@@ -64,13 +65,14 @@ from core_markets import (
 )
 from core_jobs import JOBS
 from core_screening import (
-    KIND_BUILTIN, KIND_STRATEGY, KIND_USER, MARKET_ALIASES, MARKETS, Judgement, hits as screening_hits, market_codes,
-    presets as screening_presets, scan, summarize,
+    KIND_BUILTIN, KIND_STRATEGY, KIND_USER, MARKET_ALIASES, MARKETS, Judgement, hits as screening_hits,
+    cap_currency, presets as screening_presets, scan, sector_market, stock_conditions, summarize, target_codes,
 )
 from core_settings import __version__
 from core_stocks import load_listed, load_stock_names, search_stocks, stock_index
 from core_strategies import (
-    DEFAULT_FRESHNESS, FUNDAMENTAL_METRICS, MAX_FRESHNESS, ConditionRow, ConditionSet, FundamentalRow,
+    DEFAULT_FRESHNESS, FUNDAMENTAL_METRICS, MAX_FRESHNESS, UNIT_NOTES, SECTOR_GROUPS, SECTOR_JP, SECTOR_MARKET_NAMES, SECTOR_US,
+    US_SECTORS, ConditionRow, ConditionSet, FundamentalRow, SectorRule, sector_keys, sector_label,
 )
 
 HISTORY_DEFAULT = 30   # get_price_history の既定の営業日数
@@ -104,7 +106,8 @@ server = MCPServer(
         "数字にはいつの値かを表す日付が付いています。最新のデータの日付は get_data_status で確かめられます(市場ごと)。"
         "会社指標(PER・PBR・ROE・自己資本比率など)と直近の年次決算の要約は get_fundamentals で読めます"
         "(東証・米国の株式で、ToreCan に決算が保存してある銘柄だけ)。"
-        "スクリーニング(条件に合う銘柄を全銘柄から探す。例: PER 15 倍以下で自己資本比率 50% 以上の東証プライム銘柄)は、"
+        "スクリーニング(条件に合う銘柄を全銘柄から探す。例: PER 15 倍以下で自己資本比率 50% 以上の東証プライム銘柄。"
+        "業種(銀行・保険のみ、金融を除く など)と時価総額でも絞れる)は、"
         "start_screening で始めて(ジョブ ID がすぐ返る)、get_job_status で進み具合を確かめ、"
         "完了したら get_job_result で結果を受け取ります。保存済みの条件セットは list_screening_presets で分かります。"
         # ウォッチリストへの取り込み(pico_26121211。サーバーからは書き込まないので、CSV を作ってもらう運用)
@@ -598,11 +601,88 @@ def _fundamental_row(item) -> FundamentalRow:
     value = item.get("value")
     if isinstance(value, str):
         try:
-            value = float(_plain(value).rstrip("%倍 "))
+            value = float(_plain(value).replace(",", "").rstrip("%倍億円ドル "))
         except ValueError:
             pass
     try:
         return FundamentalRow(key, bound, value)
+    except ValueError as e:
+        raise ToolFailure(str(e)) from None
+
+
+# 業種の条件の選び方の別名 -> SectorRule.mode
+SECTOR_MODE_NAMES = {"include": "include", "only": "include", "のみ": "include", "含む": "include", "選択": "include",
+                     "exclude": "exclude", "except": "exclude", "除く": "exclude", "除外": "exclude", "以外": "exclude"}
+# 業種の条件の市場の別名 -> SECTOR_JP・SECTOR_US
+SECTOR_MARKET_ALIASES = {"jp": SECTOR_JP, "東証": SECTOR_JP, "日本": SECTOR_JP, "tse": SECTOR_JP, "japan": SECTOR_JP,
+                         "us": SECTOR_US, "米国": SECTOR_US, "usa": SECTOR_US}
+
+
+def _sector_names(market: str, name) -> tuple[str, ...]:
+    """業種の名前 1 つを、区分のキーにする(まとめの名前なら複数)。
+
+    東証は 33 業種の名前(「銀行」のように「業」を省いても可)、米国は GICS の英語・日本語の名前・「金融(Financials)」の形。
+    """
+    text = _plain(name)
+    keys = sector_keys(market)
+    for key in keys:
+        if text in (_plain(key), _plain(sector_label(market, key))) or (
+                market == SECTOR_US and text == _plain(US_SECTORS[key])):
+            return (key,)
+    for group, members in SECTOR_GROUPS[market].items():
+        if text == _plain(group):
+            return members
+    partial = [key for key in keys if text and (text in _plain(key) or (market == SECTOR_US and text in _plain(US_SECTORS[key])))]
+    if len(partial) == 1:
+        return tuple(partial)
+    choices = "、".join(sector_label(market, k) for k in keys)
+    groups = "、".join(SECTOR_GROUPS[market])
+    raise ToolFailure(f"{SECTOR_MARKET_NAMES[market]}の業種がありません: {name!r}(使えるもの: {choices}"
+                      + (f"。まとめの名前: {groups}" if groups else "") + ")")
+
+
+def _sector_rule(value, default_market: str | None, guess: bool = False) -> SectorRule | None:
+    """業種の条件({"mode": "include", "sectors": ["銀行業", "保険業"]})。市場(market)は省くと、スクリーニングの市場。
+
+    guess なら(スクリーニングの市場も省かれたとき)、東証の業種で見つからなければ米国の GICS で探す。
+    """
+    if value is None or value == "" or value == {}:
+        return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            raise ToolFailure(f"sector は {{\"mode\": \"include\", \"sectors\": [\"銀行業\"]}} の形で指定してください: "
+                              f"{value!r}") from None
+    if not isinstance(value, dict):
+        raise ToolFailure(f"sector は {{\"mode\": \"include\", \"sectors\": [...]}} の形で指定してください: {value!r}")
+    market_text = value.get("market")
+    if market_text:
+        market = SECTOR_MARKET_ALIASES.get(_plain(market_text))
+        if market is None:
+            raise ToolFailure(f"sector の market は \"jp\"(東証)か \"us\"(米国)で指定してください: {market_text!r}")
+    else:
+        market = default_market
+        if market is None:
+            raise ToolFailure("この市場では業種の条件を使えません(業種があるのは東証と米国の株式だけです)")
+    mode = SECTOR_MODE_NAMES.get(_plain(value.get("mode", "include")))
+    if mode is None:
+        raise ToolFailure(f"sector の mode は \"include\"(選んだ業種のみ)か \"exclude\"(除く)で指定してください: "
+                          f"{value.get('mode')!r}")
+    names = value.get("sectors")
+    if isinstance(names, str):
+        names = [names]
+    if not isinstance(names, list) or not names:
+        raise ToolFailure("sector の sectors に、業種の名前のリストを指定してください(例 [\"銀行業\", \"保険業\"])")
+    try:
+        keys = [key for name in names for key in _sector_names(market, name)]
+    except ToolFailure:
+        if not (guess and not market_text and market == SECTOR_JP):
+            raise
+        market = SECTOR_US  # 「Financials」など、米国の名前だけで指定されたとき
+        keys = [key for name in names for key in _sector_names(market, name)]
+    try:
+        return SectorRule(market, mode, tuple(keys))
     except ValueError as e:
         raise ToolFailure(str(e)) from None
 
@@ -671,6 +751,7 @@ def _condition_set_dict(condition_set: ConditionSet) -> dict:
         "signals": [_row_dict(r, False) for r in condition_set.signals],
         "filters": [_row_dict(r, True) for r in condition_set.filters],
         "fundamentals": [{**r.to_json(), "label": r.label} for r in condition_set.fundamentals],
+        "sector": {**condition_set.sector.to_json(), "label": condition_set.sector.label} if condition_set.sector else None,
         "freshness_days": condition_set.freshness_days,
     }
 
@@ -699,7 +780,7 @@ def list_screening_presets() -> dict:
 @server.tool(description=(
     "start_screening で直接指定できる条件の一覧を返す: 財務条件の指標(fundamental_metrics。key・名前・単位・既定の向き)、"
     "シグナル・フィルターに使うコンディション(conditions。condition・状態(states)・パラメータの名前と既定値と範囲)、"
-    "市場(markets)。"
+    "市場(markets)、業種(sectors。東証は 33 業種、米国は GICS 11 セクター。groups はまとめて指定できる名前)。"
 ))
 @tool_guard
 def list_screening_conditions() -> dict:
@@ -715,12 +796,21 @@ def list_screening_conditions() -> dict:
             "example_name": built.name,
         })
     return {
-        "fundamental_metrics": [{"metric": k, "name": spec[0], "unit": spec[1], "default_bound": spec[2]}
+        "fundamental_metrics": [{"metric": k, "name": spec[0], "unit": UNIT_NOTES[spec[1]], "default_bound": spec[2]}
                                 for k, spec in FUNDAMENTAL_METRICS.items()],
+        "stock_only": "業種(sector)と時価総額(market_cap)は株式(東証・米国)だけの条件。FX・コモディティ・暗号通貨の"
+                      "市場では外して判定する(start_screening の ignored_conditions に出る)",
         "bounds": {"min": "以上(下限)", "max": "以下(上限)"},
         "conditions": conditions,
         "markets": list(MARKETS),
         "default_market": DEFAULT_MARKET,
+        "sectors": {
+            market: {"name": SECTOR_MARKET_NAMES[market],
+                     "sectors": [{"key": k, "label": sector_label(market, k)} for k in sector_keys(market)],
+                     "groups": {g: list(members) for g, members in SECTOR_GROUPS[market].items()}}
+            for market in (SECTOR_JP, SECTOR_US)
+        },
+        "sector_modes": {"include": "選んだ業種のみ", "exclude": "選んだ業種を除く"},
         "freshness_days": {"default": DEFAULT_FRESHNESS, "max": MAX_FRESHNESS},
     }
 
@@ -744,38 +834,56 @@ class ScreeningOutcome:
     "(2) 条件の直接指定。fundamentals(財務条件。すべてを満たす): "
     "[{\"metric\": \"per\", \"bound\": \"max\", \"value\": 15}, {\"metric\": \"equity_ratio\", \"bound\": \"min\", \"value\": 50}]"
     "(PER 15 倍以下 かつ 自己資本比率 50% 以上)。metric は per・per_avg3・pbr・psr・ev_ebitda・roe・equity_ratio・"
-    "operating_margin・dividend_yield・revenue_growth(表示名の \"PER\"・\"自己資本比率\" も可)、bound は \"max\"(以下)か"
-    "\"min\"(以上)、value は倍か %(% の指標は 50 = 50%)。"
+    "operating_margin・dividend_yield・revenue_growth・market_cap(表示名の \"PER\"・\"自己資本比率\"・\"時価総額\" も可)、"
+    "bound は \"max\"(以下)か\"min\"(以上)、value は倍か %(% の指標は 50 = 50%)。"
+    "時価総額(market_cap)の value は億単位(東証は億円、米国株は億ドル。1000 = 1,000 億)。"
+    "sector(業種): {\"mode\": \"include\", \"sectors\": [\"銀行業\", \"保険業\"]}(銀行・保険のみ)、"
+    "{\"mode\": \"exclude\", \"sectors\": [\"金融\"]}(金融を除く)。業種は東証なら 33 業種の名前"
+    "(\"金融\" は銀行業・証券、商品先物取引業・保険業・その他金融業のまとめ)、米国なら GICS セクター"
+    "(\"Financials\" か日本語の \"金融\"。一覧は list_screening_conditions の sectors)。market(\"jp\"・\"us\")は"
+    "省くとスクリーニングの市場に合わせる。業種が分からない銘柄(未分類)は、include では外れ、exclude では残る。"
+    "業種・財務条件・シグナル・フィルターは組み合わせられる(すべて満たす)。"
+    "業種と時価総額は株式だけの条件で、FX・コモディティ・暗号通貨の市場では外して判定する(ignored_conditions に出る)。"
     "signals(どれか 1 つが直近 freshness_days 本以内に点灯): [{\"condition\": \"SMAクロス\", \"state\": \"up\", "
     "\"params\": {\"fast\": 5, \"slow\": 25}}]。filters(最新の足ですべて成り立つ。\"exclude\": true で除外): "
     "[{\"condition\": \"終値とSMA\", \"state\": \"up\", \"params\": {\"period\": 200}}]。"
     "使えるコンディション・状態・パラメータは list_screening_conditions で分かる。"
     "freshness_days はシグナルの新鮮さ(既定はプリセットの値か 5)。"
-    f"market は市場: {'・'.join(MARKETS)}(既定 \"{DEFAULT_MARKET}\"。\"prime\"・\"us\"・\"sp500\" の書き方も可)。"
+    f"market は市場: {'・'.join(MARKETS)}(既定 \"{DEFAULT_MARKET}\"。業種の条件を含む条件セットではその業種の市場。"
+    "\"prime\"・\"us\"・\"sp500\" の書き方も可)。"
     "株価・決算は ToreCan に保存してある分だけで判定し、新しく取得はしない(財務条件は保存した決算と最新の終値でその場計算)。"
     "スクリーニングは同時に 1 つだけ(実行中なら、そのジョブ ID を添えてエラー)。"
 ))
 @tool_guard
 def start_screening(preset: str | None = None, fundamentals: list[dict] | str | None = None,
                     signals: list[dict] | str | None = None, filters: list[dict] | str | None = None,
-                    freshness_days: int | None = None, market: str = DEFAULT_MARKET) -> dict:
+                    freshness_days: int | None = None, market: str | None = None,
+                    sector: dict | str | None = None) -> dict:
     """スクリーニングのジョブを始める(説明は server.tool の description)。"""
     direct = [_rows_arg(fundamentals, "fundamentals"), _rows_arg(signals, "signals"), _rows_arg(filters, "filters")]
-    if preset and any(direct):
-        raise ToolFailure("preset と条件の直接指定(fundamentals・signals・filters)は、どちらか一方だけにしてください")
+    has_sector = sector not in (None, "", {})
+    ignored: list[str] = []  # 株式でない市場なので外した条件(業種・時価総額)
+    if preset and (any(direct) or has_sector):
+        raise ToolFailure("preset と条件の直接指定(fundamentals・signals・filters・sector)は、どちらか一方だけにしてください")
     if preset:
         found = _find_preset(preset)
         condition_set, preset_kind = found.condition_set, found.kind
     else:
-        if not any(direct):
-            raise ToolFailure("条件がありません。preset(条件セットの名前)か、fundamentals・signals・filters の"
+        if not (any(direct) or has_sector):
+            raise ToolFailure("条件がありません。preset(条件セットの名前)か、fundamentals・signals・filters・sector の"
                               "どれかを指定してください")
+        sector_default = sector_market(MARKETS[_market_choice(market)][0])
+        if sector_default is None and market is not None and has_sector:
+            # FX などの市場では、業種の条件は使わない(区分を確かめずに外し、外したことを返す)
+            ignored.append(f"業種の条件 {sector if isinstance(sector, str) else json.dumps(sector, ensure_ascii=False)}")
+            sector = None
         condition_set = ConditionSet(
             "",
             tuple(_condition_row(item, False) for item in direct[1]),
             tuple(_condition_row(item, True) for item in direct[2]),
             DEFAULT_FRESHNESS,
             tuple(_fundamental_row(item) for item in direct[0]),
+            _sector_rule(sector, sector_default, guess=market is None),
         )
         preset_kind = None
     if freshness_days is not None:
@@ -786,7 +894,19 @@ def start_screening(preset: str | None = None, fundamentals: list[dict] | str | 
         if not 1 <= freshness <= MAX_FRESHNESS:
             raise ToolFailure(f"freshness_days は 1 〜 {MAX_FRESHNESS} で指定してください: {freshness}")
         condition_set = replace(condition_set, freshness_days=freshness)
+    rule = condition_set.sector
+    if market is None and rule:  # 市場の指定がなく業種の条件があれば、その業種の市場で探す
+        market = {SECTOR_JP: "東証すべて", SECTOR_US: "米国すべて"}[rule.market]
     choice = _market_choice(market)
+    condition_set, dropped = stock_conditions(condition_set, choice)  # FX などでは業種・時価総額を外す
+    ignored += dropped
+    if condition_set.empty:
+        raise ToolFailure(f"市場「{choice}」は株式ではないので、業種・時価総額の条件は使えません"
+                          f"(外した条件: {'、'.join(ignored)})。ほかの条件を指定するか、東証・米国の市場を選んでください")
+    rule = condition_set.sector
+    if rule and sector_market(MARKETS[choice][0]) != rule.market:
+        raise ToolFailure(f"業種の条件は{SECTOR_MARKET_NAMES[rule.market]}の業種ですが、市場が「{choice}」です"
+                          f"(市場を{SECTOR_MARKET_NAMES[rule.market]}のものにしてください)")
 
     running = JOBS.running(SCREENING_KIND)
     if running:
@@ -796,8 +916,10 @@ def start_screening(preset: str | None = None, fundamentals: list[dict] | str | 
         listed = load_listed(us=True, fx=True, commodities=True, crypto=True)
     except FileNotFoundError as e:
         raise ToolFailure(str(e)) from None
-    codes = market_codes(listed, choice)
+    codes = target_codes(listed, choice, condition_set)  # 業種の条件があれば、ここで絞る
     if not codes:
+        if rule:
+            raise ToolFailure(f"市場「{choice}」に、{rule.label} の銘柄がありません")
         raise ToolFailure(f"市場「{choice}」の銘柄が、銘柄一覧にありません(銘柄一覧を作ってから使ってください)")
 
     description = f"{preset or condition_set.describe()} / {choice}"
@@ -824,6 +946,10 @@ def start_screening(preset: str | None = None, fundamentals: list[dict] | str | 
         "state": job.state,
         "market": choice,
         "total": len(codes),
+        # 業種・時価総額は株式(東証・米国)だけの条件なので、FX・コモディティ・暗号通貨では外して判定する
+        "ignored_conditions": ignored or None,
+        "ignored_message": (f"市場「{choice}」は株式ではないので、次の条件は使わずに判定します: {'、'.join(ignored)}"
+                            if ignored else None),
         "preset": preset or None,
         "preset_kind": preset_kind,
         "conditions": _condition_set_dict(condition_set),
@@ -871,12 +997,16 @@ def _hit_dict(j: Judgement, listed: pd.DataFrame) -> dict:
         "signals": [{"label": s.label, "date": f"{s.date:%Y-%m-%d}", "note": s.note or None} for s in j.signals],
         "reasons": list(j.reasons),
         "metrics": {key: _number(value) for key, value in j.metric_values} or None,
+        # 時価総額(億。market_cap_unit が 億円・億ドル)。株式で、決算が保存してある銘柄だけ
+        "market_cap": None if math.isnan(j.market_cap) else round(j.market_cap, 1),
+        "market_cap_unit": None if math.isnan(j.market_cap) else f"億{cap_currency(j.code)}",
     }
 
 
 @server.tool(description=(
     "完了したジョブの結果を返す。スクリーニングでは、該当銘柄の一覧(hits。合図の日の新しい順。コード・銘柄名・市場・業種・"
-    "終値・前日比・点灯したシグナル・根拠(reasons)・財務条件の指標の値(metrics))と、まとめ(対象銘柄数 total・"
+    "終値・前日比・点灯したシグナル・根拠(reasons)・財務条件の指標の値(metrics。時価総額は億)・"
+    "時価総額(market_cap と単位 market_cap_unit。東証は億円、米国は億ドル))と、まとめ(対象銘柄数 total・"
     "判定できた数 judged・該当数 matched・決算が未保存で外れた数 no_fundamentals・データの最終日 data_date など)。"
     "該当はデータの最終日に足がある銘柄だけ(画面の「最新の取引日の銘柄だけ」と同じ)。"
     f"limit は返す銘柄数(既定 {RESULT_DEFAULT}、上限 {RESULT_MAX})、offset は飛ばす数(続きを読むとき)。"
@@ -916,7 +1046,7 @@ def get_job_result(job_id: str, limit: int = RESULT_DEFAULT, offset: int = 0) ->
         "market": outcome.market,
         "conditions": _condition_set_dict(outcome.condition_set),
         "data_date": None if s.latest is None else f"{s.latest:%Y-%m-%d}",  # 判定に使ったデータの最終日
-        "total": s.total,                       # 対象銘柄数(市場の銘柄数)
+        "total": s.total,                       # 対象銘柄数(市場の銘柄数。業種の条件があれば絞った後)
         "judged": s.judged,                     # 判定できた銘柄数
         "matched": len(found),                  # 該当数(データの最終日に足がある銘柄)
         "matched_stale": s.matched - s.matched_latest,  # 条件には合ったが、データが古い銘柄数(含めていない)

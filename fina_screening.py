@@ -13,7 +13,9 @@
     財務条件    会社指標(PER・自己資本比率など)が、すべて条件を満たす。保存した決算(core_fundamentals)と
                 日足の最新の終値から、その場で計算する(計算方法の設定は使わない)。決算が保存されていない銘柄・
                 値が出ない銘柄(赤字の PER、銀行などの EV/EBITDA)は合わない扱い。決算はシグナル・フィルターに
-                合った銘柄だけ読む(全銘柄の決算を読むのは、財務条件だけのとき)
+                合った銘柄だけ読む(全銘柄の決算を読むのは、財務条件だけのとき)。時価総額は億円(米国株は億ドル)
+    業種        銘柄一覧の業種が条件に合う(選んだ業種のみ/除く)。東証は 33 業種、米国は GICS の 11 セクターで、
+                市場の欄で選んだ市場の区分から選ぶ。条件セットには市場と区分を一緒に保存する。判定の前に銘柄を絞る
 
 プリセット:
     組み込み      core_strategies.BUILTIN_SETS
@@ -72,17 +74,19 @@ import pandas as pd
 from core_condition import CONDITIONS
 from core_gather import APP_DIR
 from core_markets import COMMODITY, CRYPTO, FX, US, display_code, format_price
-from core_screening import MARKET_ALIASES, MARKETS, Judgement, market_codes, scan, summarize
+from core_screening import (
+    MARKET_ALIASES, MARKETS, Judgement, cap_currency, scan, sector_market, stock_conditions, summarize, target_codes,
+)
 from core_settings import THUMBNAIL_COLUMN_CHOICES, app_title, current_settings, update_settings
 from core_stocks import load_listed
 from core_strategies import (
-    BUILTIN_SETS, DEFAULT_FRESHNESS, MAX_FRESHNESS, ConditionSet, RuleStrategy, all_strategies, load_user_presets,
-    save_user_presets,
+    BUILTIN_SETS, DEFAULT_FRESHNESS, MAX_FRESHNESS, SECTOR_JP, SECTOR_MARKET_NAMES, SECTOR_US, ConditionSet,
+    RuleStrategy, SectorRule, all_strategies, load_user_presets, oku_text, save_user_presets,
 )
 from core_thumbnails import current_style
 from core_watchlist import WATCHLIST_PATH, add_codes
 from gui_chart import ChartFrame
-from gui_conditionset import ConditionSetEditor
+from gui_conditionset import ConditionSetEditor, ask_sector_rule
 from gui_theme import PAD, apply_theme
 from gui_help import attach as attach_help, attach_headings
 from gui_menu import bind_tree, popup_stock_menu
@@ -114,6 +118,7 @@ LIST_COLUMNS = {
     "close": ("終値", 74, "e"),
     "change": ("前日比", 62, "e"),
     "industry": ("業種", 130, "w"),
+    "market_cap": ("時価総額", 96, "e"),  # 億円・億ドル(決算を保存してある株式だけ)
 }
 MARK_COLUMNS = {"heart": "heart", "like": "like", "trend": None}  # 印の列 -> 印(読みの列は上げ・下げ)
 
@@ -155,6 +160,8 @@ class ScreeningFrame(ttk.Frame):
         self.results: list[Judgement] = []  # 判定した全銘柄の結果(合わなかった銘柄も含む)
         self.shown: dict[str, Judgement] = {}  # 一覧に出している銘柄
         self.scanned: ConditionSet | None = None  # 最後にスクリーニングした条件セット
+        self.sector_rule: SectorRule | None = None  # 業種の条件(なければ業種を問わない)
+        self.ignored: list[str] = []  # 最後のスクリーニングで、株式でない市場なので使わなかった条件
         self.total = 0                 # 判定する銘柄数
         self.queue = queue.Queue()     # 判定用のスレッドから画面への受け渡し
         self.cancel = threading.Event()
@@ -239,8 +246,23 @@ class ScreeningFrame(ttk.Frame):
         self.market_box = ttk.Combobox(bar, textvariable=self.market_var, values=list(MARKETS), state="readonly",
                                        width=14)
         self.market_box.pack(side="left", padx=(4, 8))
+        self.market_box.bind("<<ComboboxSelected>>", lambda e: self._on_market_changed())
         self.run_button = ttk.Button(bar, text="スクリーニング", style="Accent.TButton", command=self._on_run_button)
         self.run_button.pack(side="left")
+
+        # 業種の条件(市場の欄で選んだ市場の区分から選ぶ)。株式でない市場では行ごと隠す
+        self.market_bar = bar
+        bar = ttk.Frame(parent)
+        bar.pack(side="top", fill="x", pady=(4, 0))
+        self.sector_bar = bar
+        label = ttk.Label(bar, text="業種")
+        label.pack(side="left", anchor="n")
+        attach_help(label, "sector_condition")
+        self.sector_button = ttk.Button(bar, text="選ぶ…", width=7, command=self._choose_sector)
+        self.sector_button.pack(side="right", anchor="n")
+        self.sector_var = tk.StringVar()
+        ttk.Label(bar, textvariable=self.sector_var, wraplength=PANEL_WIDTH - 140, justify="left").pack(
+            side="left", padx=(4, 4), fill="x", expand=True)
 
         # 売買停止や上場廃止でデータが古い銘柄を、一覧から除く
         self.latest_only_var = tk.BooleanVar(value=True)
@@ -257,7 +279,57 @@ class ScreeningFrame(ttk.Frame):
         preset = self._preset(self.preset_var.get())
         self.editor.set_rows(preset.signals, preset.filters, preset.fundamentals)
         self.freshness_var.set(preset.freshness_days)
+        self.sector_rule = preset.sector
+        # 業種の条件は市場と一緒に保存してあるので、今の市場が東証と米国で違えば、その業種の市場(東証すべて・
+        # 米国すべて)にする。FX などの株式でない市場なら、市場はそのままで業種の条件は使わない(_show_sector で知らせる)
+        current = self._current_sector_market()
+        if preset.sector and current is not None and current != preset.sector.market:
+            self.market_var.set({SECTOR_JP: "東証すべて", SECTOR_US: "米国すべて"}[preset.sector.market])
+        self._show_sector()
         self._show_description()
+
+    def _current_sector_market(self) -> str | None:
+        """市場の欄で選んでいる市場の、業種の区分(SECTOR_JP・SECTOR_US)。業種のない市場は None。"""
+        return sector_market(MARKETS[self.market_var.get()][0])
+
+    def _show_sector(self):
+        """業種の条件の表示と、「選ぶ…」のボタンの状態を、今の市場と条件に合わせる。"""
+        market = self._current_sector_market()
+        if market is None:  # FX など: 業種の行は出さない。条件セットにあれば、使わないことを知らせる
+            self.sector_bar.pack_forget()
+            _, dropped = stock_conditions(self.condition_set_quiet(), self.market_var.get())
+            if dropped:
+                self.status_var.set("株式でない市場なので、次の条件は使わずに判定します: " + "、".join(dropped))
+            return
+        if not self.sector_bar.winfo_manager():  # 隠していたら、市場の行の下に戻す
+            self.sector_bar.pack(side="top", fill="x", pady=(4, 0), after=self.market_bar)
+        if self.sector_rule is None:
+            self.sector_var.set(f"すべて({SECTOR_MARKET_NAMES[market]}の業種から選べます)")
+        else:
+            self.sector_var.set(self.sector_rule.label)
+        self.sector_button.configure(state="disabled" if market is None or self.running else "normal")
+
+    def _choose_sector(self):
+        market = self._current_sector_market()
+        if market is None:
+            return
+        decided, rule = ask_sector_rule(self, market, self.sector_rule)
+        if decided and rule != self.sector_rule:
+            self.sector_rule = rule
+            self._show_sector()
+            self._on_rows_changed()
+
+    def _on_market_changed(self):
+        """市場を変えたら、業種の区分も変わる。東証と米国を行き来したら業種の条件は外す(33 業種と GICS は対応しない)。
+
+        FX などの株式でない市場では、業種の条件は残したまま使わない(株式の市場に戻すとまた使える)。
+        """
+        current = self._current_sector_market()
+        if self.sector_rule and current is not None and self.sector_rule.market != current:
+            self.sector_rule = None
+            self.status_var.set("市場を変えたので、業種の条件を外しました(業種の区分は市場ごとに違います)。")
+            self._on_rows_changed()
+        self._show_sector()
 
     def _show_description(self):
         label = self.preset_var.get()
@@ -275,6 +347,11 @@ class ScreeningFrame(ttk.Frame):
             self.preset_var.set(NEW_PRESET)
             self._show_description()
 
+    def condition_set_quiet(self) -> ConditionSet:
+        """画面の条件セット(新鮮さを確かめない。表示のためだけに使う)。"""
+        return ConditionSet("", tuple(self.editor.signals), tuple(self.editor.filters), DEFAULT_FRESHNESS,
+                            tuple(self.editor.fundamentals), self.sector_rule)
+
     def condition_set(self, name: str = "") -> ConditionSet | None:
         """画面の条件セット。新鮮さが正しくなければ、理由を出して None を返す。"""
         try:
@@ -285,7 +362,7 @@ class ScreeningFrame(ttk.Frame):
             messagebox.showerror("fina_screening", f"新鮮さは 1 - {MAX_FRESHNESS} の整数で入力してください。", parent=self)
             return None
         return ConditionSet(name, tuple(self.editor.signals), tuple(self.editor.filters), freshness,
-                            tuple(self.editor.fundamentals))
+                            tuple(self.editor.fundamentals), self.sector_rule)
 
     def _save_preset(self):
         """今の条件セットに名前を付けて保存する(ユーザープリセット)。同じ名前なら上書きを確かめる。"""
@@ -398,7 +475,8 @@ class ScreeningFrame(ttk.Frame):
         bind_tree(self.tree, lambda e, code: popup_stock_menu(
             self.tree, e, codes=[code], app_name="fina_screening", open_chart=self.open_chart,
             on_message=self.status_var.set))
-        attach_headings(self.tree, {"signal": "signal", "signal_date": "freshness", "change": "change"})
+        attach_headings(self.tree, {"signal": "signal", "signal_date": "freshness", "change": "change",
+                                    "market_cap": "market_cap"})
 
     # ---- スクリーニングの実行 ----
 
@@ -415,10 +493,20 @@ class ScreeningFrame(ttk.Frame):
         if condition_set is None:
             return
         if condition_set.empty:
-            messagebox.showinfo("fina_screening", "シグナル・フィルター・財務条件のどれかを 1 つ以上足してください。",
+            messagebox.showinfo("fina_screening", "シグナル・フィルター・財務条件・業種のどれかを 1 つ以上足してください。",
                                 parent=self)
             return
-        codes = market_codes(self.listed, self.market_var.get())
+        # 業種・時価総額は株式だけの条件。FX などでは外して判定し、そのことを結果のまとめに出す
+        condition_set, self.ignored = stock_conditions(condition_set, self.market_var.get())
+        if condition_set.empty:
+            messagebox.showinfo("fina_screening", "この市場では業種・時価総額の条件は使えません。ほかの条件を足してください。",
+                                parent=self)
+            return
+        codes = target_codes(self.listed, self.market_var.get(), condition_set)  # 業種の条件があれば、ここで絞る
+        if not codes and condition_set.sector:
+            messagebox.showinfo("fina_screening", f"この市場に、{condition_set.sector.label} の銘柄がありません。",
+                                parent=self)
+            return
         if not codes:
             how = {US: "米国の銘柄一覧は python core_listup_us.py で作り、python core_gather.py --us で株価を取得します。",
                    FX: "FX のペアの一覧は python core_listup_fx.py で作り、python core_gather.py --fx で取得します。",
@@ -481,6 +569,7 @@ class ScreeningFrame(ttk.Frame):
         self.freshness_box.configure(state="disabled" if running else "normal")
         self.save_button.configure(state="disabled" if running else "normal")
         self.editor.set_enabled(not running)
+        self._show_sector()
         self._show_description()
 
     def stop(self) -> None:
@@ -549,6 +638,7 @@ class ScreeningFrame(ttk.Frame):
                 format_price(j.code, j.close),  # 東証は円、米国はドル($)、FX はレート(3・5 桁)
                 "" if math.isnan(j.change) else f"{j.change:+.2f}%",
                 self._listed_value(j.code, "33業種区分"),
+                "" if math.isnan(j.market_cap) else oku_text(j.market_cap, cap_currency(j.code)),
             ))
         self.summary = self._summary(matched_count, judged, latest)
         if wanted is not None:
@@ -603,6 +693,8 @@ class ScreeningFrame(ttk.Frame):
                                  ("判定に失敗", counts.failed), ("決算が未保存で財務条件に合わず", counts.no_fundamentals))
             if count
         ]
+        if self.ignored:
+            notes.append("株式でない市場なので使わなかった条件: " + "、".join(self.ignored))
         return text + ("\n" + "、".join(notes) if notes else "")
 
     def _listed_value(self, code: str, column: str) -> str:
@@ -622,6 +714,8 @@ class ScreeningFrame(ttk.Frame):
             return self._listed_value(j.code, "33業種区分")
         if column == "change":
             return -math.inf if math.isnan(j.change) else j.change
+        if column == "market_cap":  # 億円と億ドルが混ざることはない(市場ごとにスクリーニングする)
+            return -math.inf if math.isnan(j.market_cap) else j.market_cap
         if column == "signal":
             return tuple(s.label for s in j.signals)
         if column == "signal_date":
@@ -813,6 +907,7 @@ def main() -> int:
         market = MARKET_ALIASES.get(market, market)
         if market in MARKETS:
             frame.market_var.set(market)
+            frame._on_market_changed()
 
     def on_close():
         frame.stop()

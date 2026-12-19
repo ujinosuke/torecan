@@ -5,6 +5,8 @@ fina_screening.py(画面)と core_mcp_server.py(AI から実行)が、同じ判�
     シグナル    直近 N 本以内(新鮮さ)に、どれか 1 つが点灯した
     フィルター  最新の足で、すべて成り立っている(除外の行は成り立っていない)
     財務条件    会社指標が、すべて条件を満たす(決算はシグナル・フィルターに合った銘柄だけ読む)
+    業種        銘柄一覧の業種(東証は 33 業種、米国は GICS セクター)が条件に合う。判定の前に銘柄を絞る
+                (target_codes。pico_26121900_screening_sector_marketcap.md)
 
 判定は 1 銘柄ごとに独立しているので、複数のプロセスに分けて同時に行う(scan)。
 1 銘柄終わるごとに on_result を呼ぶので、呼び出し側は進み具合(全銘柄数・終わった数)を出せる。
@@ -17,7 +19,7 @@ import os
 import threading
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 
 import numpy as np
@@ -26,7 +28,10 @@ import pandas as pd
 from core_fundamentals import is_target, screening_values
 from core_gather import csv_path_for, load_saved
 from core_markets import COMMODITY, CRYPTO, FX, JP, US, US_INDEX_MARKET, market_of
-from core_strategies import BUILTIN_SETS, ConditionSet, RuleStrategy, all_strategies, load_user_presets
+from core_strategies import (
+    BUILTIN_SETS, CAP_METRIC, SECTOR_JP, SECTOR_US, ConditionSet, RuleStrategy, SectorRule, all_strategies,
+    load_user_presets, sector_of_listed,
+)
 
 # 市場の選択肢(表示名 -> (市場, 「市場・商品区分」に含む文字))。先頭が画面で最初に選ばれる。
 # 空文字はその市場のすべて(東証は ETF や REIT も含む。core_gather.py が取得しない市場は除く。
@@ -74,8 +79,9 @@ class Judgement:
     signals: tuple[SignalHit, ...] = ()  # 点灯したシグナル(合図の日の新しい順)
     reasons: tuple[str, ...] = ()     # フィルターの根拠(最新の足の note)と、財務条件の値
     no_fundamentals: bool = False     # 財務条件を調べようとして、決算が保存されていなかった
-    # 財務条件の指標の値(指標のキー -> 値。値が出なければ None)。財務条件を調べた銘柄だけ
+    # 財務条件の指標の値(指標のキー -> 条件の単位の値。時価総額は億。値が出なければ None)。財務条件を調べた銘柄だけ
     metric_values: tuple[tuple[str, float | None], ...] = ()
+    market_cap: float = math.nan      # 時価総額(億。東証は円、米国はドル)。条件に合った株式だけ。出なければ nan
     error: str = ""                   # 判定できなかった理由。判定できたら空
 
     @property
@@ -94,6 +100,50 @@ def market_codes(listed: pd.DataFrame, choice: str) -> list[str]:
     else:
         chosen = in_market & kinds.str.startswith(keyword)
     return listed.index[chosen].tolist()
+
+
+def sector_market(market) -> str | None:
+    """core_markets の市場を、業種の条件の市場(SECTOR_JP・SECTOR_US)にする。業種のない市場は None。"""
+    return {JP: SECTOR_JP, US: SECTOR_US}.get(market)
+
+
+def cap_currency(code: str) -> str:
+    """時価総額の通貨(東証は「円」、米国は「ドル」)。株価の通貨のまま。"""
+    return "ドル" if market_of(code) is US else "円"
+
+
+def stock_conditions(condition_set: ConditionSet, choice: str) -> tuple[ConditionSet, list[str]]:
+    """株式だけの条件(業種・時価総額)を、株式でない市場(FX・コモディティ・暗号通貨)では外す。
+
+    返り値は (判定に使う条件セット, 外した条件の表示)。株式の市場ならそのまま返す。
+    """
+    if sector_market(MARKETS[choice][0]) is not None:
+        return condition_set, []
+    dropped = [row.label for row in condition_set.fundamentals if row.metric == CAP_METRIC]
+    if condition_set.sector:
+        dropped.append(condition_set.sector.label)
+    if not dropped:
+        return condition_set, []
+    kept = tuple(row for row in condition_set.fundamentals if row.metric != CAP_METRIC)
+    return replace(condition_set, fundamentals=kept, sector=None), dropped
+
+
+def apply_sector(listed: pd.DataFrame, codes: list[str], rule: SectorRule | None) -> list[str]:
+    """業種の条件に合う銘柄だけを残す(順はそのまま)。条件がなければそのまま返す。"""
+    if rule is None:
+        return list(codes)
+    found = []
+    for code in codes:
+        market = sector_market(market_of(code))
+        value = listed.at[code, "33業種区分"] if code in listed.index and "33業種区分" in listed.columns else None
+        if rule.accepts(market, sector_of_listed(market, value) if market else None):
+            found.append(code)
+    return found
+
+
+def target_codes(listed: pd.DataFrame, choice: str, condition_set: ConditionSet) -> list[str]:
+    """スクリーニングで判定する銘柄(市場の選択肢の銘柄を、業種の条件で絞ったもの)。"""
+    return apply_sector(listed, market_codes(listed, choice), condition_set.sector)
 
 
 def judge(condition_set: ConditionSet, code: str) -> Judgement:
@@ -130,15 +180,21 @@ def judge(condition_set: ConditionSet, code: str) -> Judgement:
                 reasons.append(f"{'除外(当てはまらず)' if row.exclude else '条件'}: {row.label} {note}".rstrip())
         no_fundamentals = False
         metric_values = []
-        if matched and condition_set.fundamentals:  # 決算は、ほかの条件に合った銘柄だけ読む
-            values = screening_values(code, base["close"])
+        values = None
+        stock = sector_market(market_of(code)) is not None
+        if matched and (condition_set.fundamentals or stock):  # 決算は、ほかの条件に合った銘柄だけ読む
+            values = screening_values(code, base["close"])  # 株式は、結果に時価総額を出すためにも読む
+        if matched and condition_set.fundamentals:
             no_fundamentals = values is None and is_target(code)  # ETF・REIT などは数えない
             for row in condition_set.fundamentals:
-                value = None if values is None else values.get(row.metric)
+                value = row.scaled(None if values is None else values.get(row.metric))  # 時価総額は億にする
                 matched = matched and row.check(value)
-                metric_values.append((row.metric, None if value is None or not math.isfinite(value) else float(value)))
-                shown = "—" if value is None else f"{value:,.1f}{' 倍' if row.unit == '倍' else '%'}"
-                reasons.append(f"財務: {row.name} {shown}({row.label.removeprefix(row.name + ' ')})")
+                metric_values.append((row.metric, None if value is None else float(value)))
+                currency = cap_currency(code)
+                condition = row.label_in(currency).removeprefix(row.name + " ")
+                reasons.append(f"財務: {row.name} {row.show(value, currency)}({condition})")
+        cap = None if values is None else values.get(CAP_METRIC)
+        base["market_cap"] = math.nan if cap is None or not math.isfinite(cap) else float(cap) / 1e8
         return Judgement(**base, matched=matched, signals=tuple(signals), reasons=tuple(reasons),
                          no_fundamentals=no_fundamentals, metric_values=tuple(metric_values))
     except Exception as e:  # noqa: BLE001  壊れた CSV など、理由を問わず次の銘柄へ進む
@@ -252,7 +308,7 @@ def presets() -> tuple[list[Preset], list[str]]:
         if isinstance(strategy, RuleStrategy):
             buy = strategy.definition.buy
             found.append(Preset(KIND_STRATEGY, ConditionSet(name, buy.signals, buy.filters, buy.freshness_days,
-                                                            buy.fundamentals), strategy.description))
+                                                            buy.fundamentals, buy.sector), strategy.description))
     return found, problems
 
 
@@ -276,6 +332,38 @@ def _selftest() -> None:
     assert judge(condition_set, "ZZZZ").error == NO_DATA
     found, _ = presets()
     assert {p.kind for p in found} >= {KIND_BUILTIN}
+
+    # 業種の条件: 「のみ」は区分の銘柄だけ、「除く」は区分の銘柄を除く。市場が違う業種は「のみ」なら 0 銘柄
+    banks = SectorRule(SECTOR_JP, "include", ("銀行業", "保険業"))
+    only = apply_sector(listed, market_codes(listed, "プライム"), banks)
+    assert only and all(listed.at[c, "33業種区分"] in ("銀行業", "保険業") for c in only)
+    rest = apply_sector(listed, market_codes(listed, "プライム"), replace(banks, mode="exclude"))
+    assert len(only) + len(rest) == len(market_codes(listed, "プライム"))
+    assert apply_sector(listed, market_codes(listed, "米国すべて"), banks) == []
+    us_fin = apply_sector(listed, market_codes(listed, "米国すべて"), SectorRule(SECTOR_US, "include", ("Financials",)))
+    assert us_fin and all(listed.at[c, "33業種区分"] == "Financials" for c in us_fin)
+    # 条件セットの保存の形: 業種・時価総額を書いて読み戻せる。前の版の形(業種なし)も読める
+    with_sector = ConditionSet("業種", fundamentals=(FundamentalRow("market_cap", "min", 1000.0),), sector=banks)
+    assert ConditionSet.from_json(with_sector.to_json()) == with_sector
+    assert ConditionSet.from_json({"name": "前の版", "signals": [], "filters": [], "freshness_days": 5}).sector is None
+    # 時価総額は億で比べる(1,000 億以上)
+    cap = FundamentalRow("market_cap", "min", 1000.0)
+    assert cap.check(cap.scaled(2e11)) and not cap.check(cap.scaled(5e10))
+    assert cap.label == "時価総額 1,000 億以上(東証は億円・米国は億ドル)" and cap.label_in("ドル") == "時価総額 1,000 億ドル以上"
+    assert with_sector.to_json()["fundamentals"][0]["unit"].startswith("億")  # 保存したファイルでも単位が分かる
+    # 業種が分からない銘柄(未分類)は、「のみ」で外れ、「除く」で残る
+    us_all = market_codes(listed, "米国すべて")
+    unknown = [c for c in us_all if sector_of_listed(SECTOR_US, listed.at[c, "33業種区分"]) is None]
+    us_rule = SectorRule(SECTOR_US, "include", ("Financials",))
+    assert not set(unknown) & set(apply_sector(listed, us_all, us_rule))
+    assert set(unknown) <= set(apply_sector(listed, us_all, replace(us_rule, mode="exclude")))
+    # 株式でない市場(FX など)では、業種・時価総額の条件を外す(ほかの条件は残す)
+    mixed = replace(with_sector, fundamentals=(cap, FundamentalRow("per", "max", 15.0)))
+    kept, dropped = stock_conditions(mixed, "FX")
+    assert kept.sector is None and [r.metric for r in kept.fundamentals] == ["per"] and len(dropped) == 2
+    assert stock_conditions(mixed, "プライム") == (mixed, [])
+    # 条件に合った株式には、時価総額(億)が付く
+    assert any(not math.isnan(j.market_cap) for j in hits(results))
     print(f"core_screening: セルフテスト OK({summary.judged} 銘柄を判定、該当 {summary.matched_latest})")
 
 

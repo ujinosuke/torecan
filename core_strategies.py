@@ -46,6 +46,7 @@ Strategy の役目(基本クラス。コードで書くストラテジーもこ�
     条件セット {"name": "...", "signals": [{"condition": "SMAクロス", "state": "up", "params": {"fast": 5, "slow": 25}}],
                 "filters": [{"condition": "終値とSMA", "state": "down", "params": {"period": 75}, "exclude": true}],
                 "freshness_days": 5}
+                (スクリーニングの財務条件 "fundamentals" と業種の条件 "sector" は、あるときだけ書く)
     利用者が保存した条件セット(スクリーニングのユーザープリセット)は screening_presets.json に置く。
 
 使い方(動作の確認):
@@ -279,6 +280,7 @@ class ConditionRow:
 
 # 財務条件に使える指標(core_fundamentals.METRIC_KEYS のキー -> (表示名, 単位, 既定の向き, 用語のキー))
 # 単位が「倍」の指標は、0 以下(赤字など)なら条件に合わない扱い
+# 単位が「億」の指標(時価総額)は、値を 1 億で割って比べる(東証は億円、米国株は億ドル。株価の通貨のまま)
 FUNDAMENTAL_METRICS = {
     "per": ("PER", "倍", "max", "per"),
     "per_avg3": ("平均EPS PER(3年)", "倍", "max", "per_avg3"),
@@ -290,8 +292,19 @@ FUNDAMENTAL_METRICS = {
     "operating_margin": ("営業利益率", "%", "min", "operating_margin_ttm"),
     "dividend_yield": ("配当利回り", "%", "min", "dividend_yield"),
     "revenue_growth": ("売上高成長率(前期比)", "%", "min", "revenue_growth"),
+    "market_cap": ("時価総額", "億", "min", "market_cap"),
 }
 FUNDAMENTAL_BOUNDS = {"min": "以上", "max": "以下"}
+UNIT_SCALES = {"億": 1e8}  # 単位ごとの、もとの値を割る数(ないものは 1)
+UNIT_TEXTS = {"倍": " 倍", "%": "%", "億": " 億"}  # 値の後ろに付ける単位の表示
+# 単位の説明(条件セットの保存・MCP の説明に出す。時価総額は市場で通貨が違う)
+UNIT_NOTES = {"倍": "倍", "%": "%", "億": "億(東証は億円、米国株は億ドル)"}
+CAP_METRIC = "market_cap"  # 時価総額(株式だけの条件。FX などの市場では無視する)
+
+
+def oku_text(value: float, currency: str) -> str:
+    """億単位の値の表示(例: 5,320 億円、1,234 億ドル)。currency は「円」「ドル」。"""
+    return f"{value:,.0f} 億{currency}"
 
 
 @dataclass(frozen=True)
@@ -324,24 +337,147 @@ class FundamentalRow:
 
     @property
     def label(self) -> str:
-        """文として読める表示(例: PER 15 倍以下)。"""
-        unit = " 倍" if self.unit == "倍" else "%"
-        return f"{self.name} {self.value:g}{unit}{FUNDAMENTAL_BOUNDS[self.bound]}"
+        """文として読める表示(例: PER 15 倍以下、時価総額 1,000 億以上(東証は億円・米国は億ドル))。"""
+        text = f"{self.name} {self.value:,g}{UNIT_TEXTS[self.unit]}{FUNDAMENTAL_BOUNDS[self.bound]}"
+        return text + "(東証は億円・米国は億ドル)" if self.unit == "億" else text
+
+    def label_in(self, currency: str) -> str:
+        """通貨の分かる銘柄での表示(例: 時価総額 1,000 億円以上)。億でない指標は label と同じ。"""
+        if self.unit != "億":
+            return self.label
+        return f"{self.name} {oku_text(self.value, currency)}{FUNDAMENTAL_BOUNDS[self.bound]}"
+
+    def scaled(self, value: float | None) -> float | None:
+        """もとの値(時価総額は円・ドル)を、条件の単位の値(時価総額は億)にする。値がなければ None。"""
+        if value is None or not math.isfinite(value):
+            return None
+        return value / UNIT_SCALES.get(self.unit, 1)
+
+    def show(self, value: float | None, currency: str = "") -> str:
+        """条件の単位の値の表示(例: 12.3 倍、5,320 億円)。currency は億の後ろに付ける通貨。値がなければ「—」。"""
+        if value is None:
+            return "—"
+        return oku_text(value, currency) if self.unit == "億" else f"{value:,.1f}{UNIT_TEXTS[self.unit]}"
 
     def check(self, value: float | None) -> bool:
-        """値が条件を満たすか。値がない・倍の指標で 0 以下なら False。"""
+        """値(条件の単位。scaled した値)が条件を満たすか。値がない・倍の指標で 0 以下なら False。"""
         if value is None or not math.isfinite(value) or (self.unit == "倍" and value <= 0):
             return False
         return value >= self.value if self.bound == "min" else value <= self.value
 
     def to_json(self) -> dict:
-        return {"metric": self.metric, "bound": self.bound, "value": self.value}
+        # 単位は読み返すときには使わない(保存したファイルを見て単位が分かるように書いておく)
+        return {"metric": self.metric, "bound": self.bound, "value": self.value, "unit": UNIT_NOTES[self.unit]}
 
     @classmethod
     def from_json(cls, data) -> "FundamentalRow":
         if not isinstance(data, dict):
             raise ValueError(f"財務条件の形が違います: {data!r}")
         return cls(str(data.get("metric", "")), str(data.get("bound", "")), data.get("value"))
+
+
+# ---- 業種(セクター)の条件 ----
+# 東証は 33 業種、米国は GICS の 11 セクター。一対一に対応しないので、市場ごとに区分の一覧を分ける。
+# 銘柄一覧の「33業種区分」の列に、東証は 33 業種の名前、米国は GICS のセクター(英語)が入っている。
+
+SECTOR_JP = "jp"
+SECTOR_US = "us"
+SECTOR_MARKET_NAMES = {SECTOR_JP: "東証", SECTOR_US: "米国"}
+SECTOR_MODES = {"include": "のみ", "exclude": "を除く"}
+
+# 東証の 33 業種(業種コードの順)。キーも表示名も銘柄一覧の名前のまま
+JP_SECTORS = (
+    "水産・農林業", "鉱業", "建設業", "食料品", "繊維製品", "パルプ・紙", "化学", "医薬品", "石油・石炭製品", "ゴム製品",
+    "ガラス・土石製品", "鉄鋼", "非鉄金属", "金属製品", "機械", "電気機器", "輸送用機器", "精密機器", "その他製品",
+    "電気・ガス業", "陸運業", "海運業", "空運業", "倉庫・運輸関連業", "情報・通信業", "卸売業", "小売業",
+    "銀行業", "証券、商品先物取引業", "保険業", "その他金融業", "不動産業", "サービス業",
+)
+# 米国の GICS 11 セクター(英語のキー -> 日本語の名前)
+US_SECTORS = {
+    "Energy": "エネルギー",
+    "Materials": "素材",
+    "Industrials": "資本財",
+    "Consumer Discretionary": "一般消費財",
+    "Consumer Staples": "生活必需品",
+    "Health Care": "ヘルスケア",
+    "Financials": "金融",
+    "Information Technology": "情報技術",
+    "Communication Services": "コミュニケーション・サービス",
+    "Utilities": "公益事業",
+    "Real Estate": "不動産",
+}
+# 銘柄一覧に GICS と違う書き方で入っている名前(Nasdaq-100 の一覧など) -> GICS のキー
+US_SECTOR_ALIASES = {"Technology": "Information Technology", "Telecommunications": "Communication Services"}
+# まとめて選ぶときの名前(MCP で「金融を除く」などと指定するため) -> その市場の区分のキー
+SECTOR_GROUPS = {
+    SECTOR_JP: {"金融": ("銀行業", "証券、商品先物取引業", "保険業", "その他金融業")},
+    SECTOR_US: {},
+}
+
+
+def sector_keys(market: str) -> tuple[str, ...]:
+    """市場の区分のキーの一覧(表示の順)。"""
+    return JP_SECTORS if market == SECTOR_JP else tuple(US_SECTORS)
+
+
+def sector_label(market: str, key: str) -> str:
+    """区分の表示名(東証は名前のまま、米国は「金融(Financials)」の形)。"""
+    return f"{US_SECTORS[key]}({key})" if market == SECTOR_US and key in US_SECTORS else key
+
+
+def sector_of_listed(market: str, value) -> str | None:
+    """銘柄一覧の「33業種区分」の値を、その市場の区分のキーにする。分からなければ None。"""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if market == SECTOR_US:
+        value = US_SECTOR_ALIASES.get(value, value)
+    return value if value in sector_keys(market) else None
+
+
+@dataclass(frozen=True)
+class SectorRule:
+    """業種の条件(市場・のみ/除く・区分)。作るときに確かめる(正しくなければ ValueError)。
+
+    市場が違う銘柄は、その市場の区分に入らない扱い(「のみ」なら合わない、「除く」なら合う)。
+    """
+    market: str
+    mode: str
+    sectors: tuple[str, ...]
+
+    def __post_init__(self):
+        if self.market not in SECTOR_MARKET_NAMES:
+            raise ValueError(f"業種の市場が違います: {self.market!r}")
+        if self.mode not in SECTOR_MODES:
+            raise ValueError(f"業種の選び方が違います: {self.mode!r}")
+        keys = sector_keys(self.market)
+        sectors = tuple(dict.fromkeys(self.sectors))
+        unknown = [s for s in sectors if s not in keys]
+        if unknown:
+            raise ValueError(f"{SECTOR_MARKET_NAMES[self.market]}の業種にありません: {'、'.join(map(str, unknown))}")
+        if not sectors:
+            raise ValueError("業種を 1 つ以上選んでください")
+        object.__setattr__(self, "sectors", tuple(k for k in keys if k in sectors))  # 一覧の順にそろえる
+
+    @property
+    def label(self) -> str:
+        """文として読める表示(例: 業種(東証): 銀行業・保険業のみ)。"""
+        names = "・".join(sector_label(self.market, s) for s in self.sectors)
+        return f"業種({SECTOR_MARKET_NAMES[self.market]}): {names}{SECTOR_MODES[self.mode]}"
+
+    def accepts(self, market: str, sector: str | None) -> bool:
+        """市場(SECTOR_JP・SECTOR_US。それ以外は None など)と区分のキーの銘柄が、条件に合うか。"""
+        inside = market == self.market and sector in self.sectors
+        return inside if self.mode == "include" else not inside
+
+    def to_json(self) -> dict:
+        return {"market": self.market, "mode": self.mode, "sectors": list(self.sectors)}
+
+    @classmethod
+    def from_json(cls, data) -> "SectorRule":
+        if not isinstance(data, dict) or not isinstance(data.get("sectors"), list):
+            raise ValueError(f"業種の条件の形が違います: {data!r}")
+        return cls(str(data.get("market", "")), str(data.get("mode", "")), tuple(str(s) for s in data["sectors"]))
 
 
 @dataclass(frozen=True)
@@ -361,6 +497,7 @@ class ConditionSet:
     filters: tuple[ConditionRow, ...] = ()
     freshness_days: int = DEFAULT_FRESHNESS  # スクリーニングで、直近何本以内のシグナルを拾うか
     fundamentals: tuple[FundamentalRow, ...] = ()  # 財務条件(スクリーニングだけで使う)
+    sector: SectorRule | None = None  # 業種の条件(スクリーニングだけで使う。なければ業種を問わない)
 
     def evaluate(self, bars: pd.DataFrame) -> Evaluation:
         """足の全体を調べる。同じコンディション(パラメータも同じ)は 1 回だけ計算する。"""
@@ -395,12 +532,14 @@ class ConditionSet:
             parts.append("除外: " + "、".join(nots))
         if self.fundamentals:
             parts.append("財務: " + "、".join(row.label for row in self.fundamentals))
+        if self.sector:
+            parts.append(self.sector.label)
         return " / ".join(parts)
 
     @property
     def empty(self) -> bool:
         """条件が 1 つもないか。"""
-        return not (self.signals or self.filters or self.fundamentals)
+        return not (self.signals or self.filters or self.fundamentals or self.sector)
 
     def to_json(self) -> dict:
         data = {
@@ -411,6 +550,8 @@ class ConditionSet:
         }
         if self.fundamentals:  # 財務条件がなければ書かない(前の版と同じ形のまま)
             data["fundamentals"] = [row.to_json() for row in self.fundamentals]
+        if self.sector:  # 業種の条件も、なければ書かない
+            data["sector"] = self.sector.to_json()
         return data
 
     @classmethod
@@ -426,6 +567,7 @@ class ConditionSet:
             tuple(ConditionRow.from_json(row) for row in data.get("filters") or []),
             freshness,
             tuple(FundamentalRow.from_json(row) for row in data.get("fundamentals") or []),  # 前の版のファイルにはない
+            SectorRule.from_json(data["sector"]) if data.get("sector") else None,  # 前の版のファイルにはない
         )
 
 
