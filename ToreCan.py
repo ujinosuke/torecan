@@ -20,7 +20,8 @@
                     会社指標(決算など。core_fundamentals.py)は、古い・未取得の銘柄を 1 回に上限の数まで取る。
                     会社指標の保存の状態(保存済みの数・一番古い取得・失敗の数)も出す。
                     銘柄設定の「会社指標全取得」の進み具合・結果も、このカードに出す(中止もここ)。
-                    自動取得(core_update.py --stage jp / us)が動いていれば、直近の結果も出す(失敗・停止は警告の色)
+                    自動取得(core_update.py --stage jp / us)が動いていれば、直近の結果を「詳細」に出す(失敗・停止は警告の色)。
+                    自動取得が終わったら(結果のファイルが変わったら)、状態を調べ直して最終日を新しくする
     銘柄設定       最新の銘柄一覧(listed_stocks)の年月。新しい月の一覧が出ていれば、取得の手順を案内する。
                     listed_stocks に JPX の data_j.xlsx が置かれていれば、ホームを開いたとき(株価データを
                     調べるとき)に、その「日付」の年月の CSV(T2611.csv など)を自動で作る
@@ -31,7 +32,7 @@
     ヒートマップ    四角の大きさ = 評価額、色 = 前日比(または含み損益率)。業種ごとにまとめる。
                     ダブルクリックでその銘柄のチャートを開く
     設定            全プログラム共通の設定(settings.json): 色の決まり(海外式・日本式)、ベンチマーク、
-                    相関の期間、データフォルダ、自動取得(オン・オフと時刻。保存するとタスクスケジューラに反映する。
+                    相関の期間、サムネイルの列数(ウォッチリスト・スクリーニング)、データフォルダ、自動取得(オン・オフと時刻。保存するとタスクスケジューラに反映する。
                     core_autofetch.py)。開いているプログラムは、起動し直すと反映される。
                     「初期化」のタブで、プログラムごと・すべての保存ファイルを初期化できる
                     (消すのではなく backup フォルダに移す。株価データと銘柄一覧は消さない)
@@ -76,7 +77,7 @@ from core_asset_value import AssetOverview, asset_overview
 from core_compare import BENCHMARK_CHOICES, CORRELATION_PERIODS
 from core_reset import NOTHING_SAVED, RESET_TARGETS, existing_files, reset
 from core_settings import (
-    APP_DIR, COLOR_SCHEMES, Settings, __version__, acquire_lock, data_root, is_japan_style, load_settings,
+    APP_DIR, COLOR_SCHEMES, THUMBNAIL_COLUMN_CHOICES, Settings, __version__, acquire_lock, data_root, is_japan_style, load_settings,
     market_colors, parse_time, profit_colors, release_lock, update_settings,
 )
 from gui_chart import CONDITIONS, OSCILLATORS, TIMEFRAMES, chart_defaults
@@ -301,13 +302,16 @@ class DataCard:
         self.priority_done = False  # データ更新で、ウォッチリスト・保有の銘柄が終わったか
         self.checking = False
         self.status: core_gather.DataStatus | None = None
+        # 自動取得の結果のファイルの更新時刻。自動取得はタスクスケジューラが別のプロセスで動かすので、
+        # ホームを開いたままだと最終日が古いままになる。見回りで時刻が変わったのに気づいたら、状態を調べ直す
+        self.records_mtime = self._records_mtime()
 
         self.card, header, body = make_card(parent, "株価データ", "chart")
         self.latest_var, self.count_var, self.result_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.latest_label = ttk.Label(body, textvariable=self.latest_var, style="Card.TLabel",
                                       font=fonts(parent)["body_bold"])
         self.latest_label.pack(side="top", anchor="w")
-        # いつも出すのは短いまとめ(収録数と、更新が必要な市場・自動取得の問題だけ)。市場ごとの最終日・会社指標・
+        # いつも出すのは短いまとめ(収録数と、更新が必要な市場だけ)。市場ごとの最終日・会社指標・
         # 自動取得の結果の全文は「詳細」で開く(下のヒートマップが隠れないように。開いた状態は覚えない)
         self.summary_var = tk.StringVar()
         self.summary_label = ttk.Label(body, textvariable=self.summary_var, style="CardMuted.TLabel",
@@ -352,11 +356,32 @@ class DataCard:
             self.detail_frame.pack(side="top", fill="x", before=self.button_line)
             self.detail_button.configure(text="詳細 ▴")
 
+    @staticmethod
+    def _records_mtime() -> float | None:
+        """自動取得の結果のファイル(logs/last_auto_fetch.json)の更新時刻。なければ None。"""
+        try:
+            return core_update.RESULT_PATH.stat().st_mtime
+        except OSError:
+            return None
+
+    def watch_auto_fetch(self) -> None:
+        """自動取得が終わった(結果のファイルが書き換わった)ら、株価データの状態を調べ直す(見回りで呼ぶ)。
+
+        データ更新中・調べている途中なら、次の見回りに回す(手動の更新の後は、終わったときに調べ直している)。
+        """
+        if self.gathering or self.checking:
+            return
+        mtime = self._records_mtime()
+        if mtime != self.records_mtime:
+            logger.info("自動取得の結果が更新されたので、株価データの状態を調べ直します")
+            self.check_status()
+
     def check_status(self) -> None:
         """株価データの状態を別のスレッドで調べる(各 CSV の末尾を読むので、数秒かかることがある)。"""
         if self.checking:
             return
         self.checking = True
+        self.records_mtime = self._records_mtime()  # この時点までの自動取得の結果は、今回の状態に入る
         self.latest_var.set("株価データを調べています…")
 
         def work():
@@ -442,8 +467,8 @@ class DataCard:
     def _show_auto_fetch(self, pending: list[str] | None = None) -> None:
         """直近の自動取得の結果(段階ごと。新しい順。詳細に出す)と、いつも出すまとめの行。
 
-        まとめの行は、更新が必要な市場(pending。None ならデータがないので出さない)と、問題のあった自動取得の 1 行目。
-        失敗・停止・エラーがあれば警告の色にする。
+        まとめの行は、更新が必要な市場(pending。None ならデータがないので出さない)だけ。自動取得の失敗・停止は
+        いつも出すと目立ちすぎるので、詳細だけに警告の色で出す(pico_26121901)。
         """
         records = sorted(core_update.load_records().values(), key=lambda r: r.get("finished_at", ""), reverse=True)
         self.auto_var.set("\n".join(core_update.describe_record(r) for r in records))
@@ -453,11 +478,8 @@ class DataCard:
             summary.append(f"更新が必要: {'・'.join(pending)}")
         elif pending is not None:
             summary.append("米国・金利・FX などもそろっています(内訳は「詳細」)")
-        # 問題のあった自動取得は、見出しだけ(「自動取得 12/12 7:02 米国分 一部失敗」。数の内訳は詳細に)
-        summary += [core_update.describe_record(r).split("\n")[0].split("(")[0]
-                    for r in records if core_update.record_is_problem(r)]
         self.summary_var.set("\n".join(summary))
-        self.summary_label.configure(style="CardWarning.TLabel" if problem or pending else "CardMuted.TLabel")
+        self.summary_label.configure(style="CardWarning.TLabel" if pending else "CardMuted.TLabel")
         self.auto_label.configure(style="CardWarning.TLabel" if problem else "CardMuted.TLabel")
 
     # ---- データ更新 ----
@@ -1150,6 +1172,7 @@ class SettingsDialog(tk.Toplevel):
         self.bench_var = tk.StringVar(value=next(
             (k for k, v in self.bench_names.items() if v == settings.benchmark), next(iter(self.bench_names))))
         self.period_var = tk.StringVar(value=settings.corr_period)
+        self.columns_var = tk.StringVar(value=str(settings.thumbnail_columns))
         self.dir_var = tk.StringVar(value=settings.data_dir)
         self.help_var = tk.BooleanVar(value=settings.help_tooltips)
         self.auto_var = tk.BooleanVar(value=settings.auto_fetch)
@@ -1191,6 +1214,15 @@ class SettingsDialog(tk.Toplevel):
         line.grid(row=row, column=1, sticky="w")
         for name in CORRELATION_PERIODS:
             ttk.Radiobutton(line, text=name, value=name, variable=self.period_var).pack(side="left", padx=(0, PAD))
+        row += 1
+        # サムネイルの列数(ウォッチリストのグループ表示と、スクリーニングのサムネイルで共通。pico_26121901)
+        ttk.Label(form, text="サムネイルの列数").grid(row=row, column=0, sticky="w", padx=(0, PAD2), pady=4)
+        line = ttk.Frame(form)
+        line.grid(row=row, column=1, sticky="w")
+        ttk.Combobox(line, textvariable=self.columns_var, values=[str(n) for n in THUMBNAIL_COLUMN_CHOICES],
+                     state="readonly", width=3).pack(side="left")
+        ttk.Label(line, text="  ウォッチリストのグループ表示と、スクリーニングのサムネイル一覧", style="Muted.TLabel").pack(
+            side="left")
         row += 1
         row = self._build_chart_defaults(form, row)
         ttk.Label(form, text="用語の説明").grid(row=row, column=0, sticky="w", padx=(0, PAD2), pady=(PAD2, 4))
@@ -1453,7 +1485,7 @@ class SettingsDialog(tk.Toplevel):
                             corr_period=self.period_var.get(), data_dir=data_dir,
                             chart_defaults=self._chart_defaults_now(), help_tooltips=self.help_var.get(),
                             auto_fetch=self.auto_var.get(), auto_fetch_jp_time=times["日本分"],
-                            auto_fetch_us_time=times["米国分"])
+                            auto_fetch_us_time=times["米国分"], thumbnail_columns=int(self.columns_var.get()))
         except OSError as e:
             messagebox.showerror(APP_NAME, f"settings.json に保存できません。\n{e}", parent=self)
             return
@@ -1622,6 +1654,7 @@ class HomeApp(tk.Frame):
         self.rail.tick()
         self.master_banner.poll()
         self.data_card.poll()
+        self.data_card.watch_auto_fetch()
         self.asset_card.tick()
         self.after(TICK, self._tick)
 

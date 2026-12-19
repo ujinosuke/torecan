@@ -33,7 +33,7 @@ from tkinter import ttk
 
 from PIL import Image, ImageTk
 
-from core_settings import market_colors
+from core_settings import market_colors, profit_colors
 from core_thumbnails import ThumbnailStyle, make_thumbnails_parallel
 from gui_theme import BORDER, CARD, DISABLED, PAD, TEXT_MUTED, fonts
 
@@ -81,6 +81,8 @@ class ThumbItem:
     title: str                 # 銘柄名・コード
     detail: str = ""           # 説明の行(シグナルと合図の日など)
     image: Path | None = None  # PNG の場所。まだなければ None(「作成中」と出す)
+    price: str = ""            # 値段の行(例: 終値 4,035.0)。空なら値段の行を出さない
+    change: str = ""           # 前日比(例: +0.50%、金利は -5.4bp)。値段の右に大きな太字で、上げ・下げの色で出す
 
 
 @dataclass
@@ -88,6 +90,7 @@ class _Cell:
     frame: ttk.Frame
     canvas: tk.Canvas
     detail: ttk.Label
+    change: ttk.Label | None = None  # 前日比(値段の行がなければ None)
     buttons: dict[str, tk.Label] = field(default_factory=dict)
     photo: ImageTk.PhotoImage | None = None  # 表示中の画像(参照を持っていないと消える)
     photo_key: tuple | None = None           # (PNG の場所, 幅)。同じなら縮小し直さない
@@ -114,6 +117,8 @@ class ThumbnailGrid(ttk.Frame):
         self.selected: str | None = None
         self.colors = mark_colors()
         self.font = fonts(self)
+        # 前日比の文字。銘柄名(本文の太字)より大きくして、ひと目で上げ・下げが分かるようにする
+        self.change_font = (self.font["body"][0], 15, "bold")
         self._width = 0          # 今の並びを作ったときの幅
         self._relayout_job = None
 
@@ -269,11 +274,20 @@ class ThumbnailGrid(ttk.Frame):
         canvas.pack(side="top", fill="x")
         title = ttk.Label(frame, text=item.title, style="Card.TLabel", font=self.font["body_bold"], anchor="w")
         title.pack(side="top", fill="x", pady=(4, 0))
+        quote = change = None
+        if item.price:  # 値段の行: 終値の右に、前日比を大きな太字で(上げ・下げの色は全体設定の色の決まり)
+            quote = ttk.Frame(frame, style="CardInner.TFrame")
+            quote.pack(side="top", fill="x")
+            ttk.Label(quote, text=item.price, style="Card.TLabel").pack(side="left", anchor="s", pady=(0, 2))
+            change = tk.Label(quote, text=item.change, font=self.change_font, background=CARD,
+                              foreground=self._change_color(item.change))
+            change.pack(side="left", anchor="s", padx=(8, 0))
         detail = ttk.Label(frame, text=item.detail, style="CardMuted.TLabel", justify="left", anchor="w")
-        detail.pack(side="top", fill="x")
+        if item.detail:
+            detail.pack(side="top", fill="x")
         bar = ttk.Frame(frame, style="CardInner.TFrame")
         bar.pack(side="top", fill="x", pady=(4, 0))
-        cell = _Cell(frame, canvas, detail)
+        cell = _Cell(frame, canvas, detail, change)
         on = self.marks.get(item.code, set())
         for mark in self.shown_marks:
             symbol = MARKS[mark][0]
@@ -286,11 +300,21 @@ class ThumbnailGrid(ttk.Frame):
             ttk.Button(bar, text="チャートへ", command=lambda c=item.code: self.on_open(c)).pack(side="right")
 
         canvas.bind("<Button-1>", lambda e, c=item.code: self.on_open(c))
-        for widget in (frame, canvas, title, detail, bar, *cell.buttons.values()):
+        extra = [quote, *quote.winfo_children()] if quote is not None else []
+        for widget in (frame, canvas, title, detail, bar, *extra, *cell.buttons.values()):
             self._bind_wheel(widget)
             if self.on_menu is not None:
                 widget.bind("<Button-3>", lambda e, c=item.code: self.on_menu(e, c))
         return cell
+
+    @staticmethod
+    def _change_color(text: str) -> str:
+        """前日比の文字の色(+ は上昇の色、- は下落の色。0 や空は控えめの色)。"""
+        up, down = profit_colors()
+        number = text.lstrip("+-−").rstrip("%bp")
+        if not number or not any(c in "123456789" for c in number):
+            return TEXT_MUTED
+        return up if text.startswith("+") else down if text[:1] in "-−" else TEXT_MUTED
 
     def _image_width(self) -> int:
         width = self.canvas.winfo_width()

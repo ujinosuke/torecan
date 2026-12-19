@@ -47,7 +47,8 @@
                     グループ    選んだグループの銘柄のミニチャート(core_thumbnails.py)を、一覧と同じ順に
                                 格子に並べる(gui_thumbgrid.py。スクリーニングのサムネイル一覧と同じ部品)。
                                 合図の日がないので ▼ の印は付けない(期間の終わりは最新のデータの日)。
-                                列数(1 - 3)はスクリーニングと共通の全体設定(settings.json の thumbnail_columns)。
+                                列数(1 - 3)はホームの設定の「サムネイルの列数」で決める(スクリーニングと共通。
+                                settings.json の thumbnail_columns)。
                                 画像か「チャートへ」で、その銘柄を選んで個別の表示に切り替える
     入出力          「入出力」ボタンのメニュー(core_watchlist_io.py)。
                     エクスポート  選択中のグループ、または全グループを CSV(グループ,コード,銘柄名,ハート,上げ,下げ。
@@ -72,7 +73,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from gui_theme import PAD, apply_theme
 from core_chartstore import migrate_drawings
 from gui_chart import DISPLAY_KEYS, ChartFrame
-from core_settings import THUMBNAIL_COLUMN_CHOICES, app_title, current_settings, load_settings, update_settings
+from core_settings import app_title, current_settings, load_settings, update_settings
 from core_thumbnails import current_style
 from core_asset_value import asset_mtime, load_holdings
 from core_gather import GatherBusy, GatherCancelled, csv_path_for, gather, load_saved, resolve_code
@@ -249,7 +250,7 @@ class WatchlistFrame(ttk.Frame):
         self.chart = ChartFrame(right)
         self.chart.pack(fill="both", expand=True)
         self.grid_view = ThumbnailGrid(right, on_open=self._open_chart_of, on_toggle=self._toggle_mark,
-                                       on_menu=self._on_grid_menu, columns=int(self.columns_var.get()),
+                                       on_menu=self._on_grid_menu, columns=current_settings().thumbnail_columns,
                                        marks=GRID_MARKS, chart_button=True)
         panes.add(left, weight=0)
         panes.add(right, weight=1)
@@ -297,7 +298,7 @@ class WatchlistFrame(ttk.Frame):
                 self.edit_buttons.append(button)
 
     def _build_mode_bar(self, parent):
-        """右側の表示(個別・グループ)と、グループの表示の列数。"""
+        """右側の表示(個別・グループ)。グループの表示の列数は、ホームの設定(サムネイルの列数)で決める。"""
         bar = ttk.Frame(parent)
         bar.pack(side="top", fill="x", padx=4, pady=(6, 0))
         ttk.Label(bar, text="表示").pack(side="left", padx=(0, 6))
@@ -305,12 +306,6 @@ class WatchlistFrame(ttk.Frame):
         for mode in MODES:
             ttk.Radiobutton(bar, text=mode, value=mode, variable=self.mode_var, command=self._show_mode).pack(
                 side="left", padx=(0, 8))
-        ttk.Label(bar, text="列").pack(side="left", padx=(8, 4))
-        self.columns_var = tk.StringVar(value=str(current_settings().thumbnail_columns))
-        box = ttk.Combobox(bar, textvariable=self.columns_var, values=[str(n) for n in THUMBNAIL_COLUMN_CHOICES],
-                           state="readonly", width=3)
-        box.pack(side="left")
-        box.bind("<<ComboboxSelected>>", lambda e: self._on_columns())
         # グループの書き出し・取り込み(CSV)
         io_button = ttk.Menubutton(bar, text="入出力")
         menu = tk.Menu(io_button, tearoff=False)
@@ -764,8 +759,11 @@ class WatchlistFrame(ttk.Frame):
         for code in codes:
             close, change = self._quote(code)
             label = "利回り" if is_rate(code) else "レート" if is_fx(code) else "終値"  # 金利は利回り(%)と変化幅(bp)
-            detail = "株価データがありません" if close == "データなし" else f"{label} {close}  {change}".rstrip()
-            items.append(ThumbItem(code, f"{self._stock_name(code)}({display_code(code)})".lstrip(), detail))
+            title = f"{self._stock_name(code)}({display_code(code)})".lstrip()
+            if close == "データなし":
+                items.append(ThumbItem(code, title, "株価データがありません"))
+            else:  # 前日比は値段の右に大きな太字で(gui_thumbgrid)
+                items.append(ThumbItem(code, title, price=f"{label} {close}", change=change))
         self.grid_view.set_items(items, self.marks, "このグループには銘柄がありません。")
         selected = self.tree.selection()
         self.grid_view.select(selected[0] if selected else None)
@@ -782,15 +780,6 @@ class WatchlistFrame(ttk.Frame):
         # 合図の日がないので None(▼ の印を付けない。期間の終わりは最新のデータの日)
         self.grid_view.generate([(code, None) for code in missing], self.thumb_style, on_progress=progress,
                                 on_done=finished)
-
-    def _on_columns(self) -> None:
-        """サムネイルの列数を変え、全体設定(settings.json。スクリーニングと共通)に保存する。"""
-        columns = int(self.columns_var.get())
-        self.grid_view.set_columns(columns)
-        try:
-            update_settings(thumbnail_columns=columns)
-        except OSError as e:
-            self.status_var.set(f"列数を settings.json に保存できません: {e}")
 
     def _toggle_mark(self, code: str, mark: str) -> None:
         """印を付け外しして、watchlist.json に保存する(上げと下げはどちらか 1 つ)。"""

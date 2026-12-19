@@ -73,7 +73,7 @@ import pandas as pd
 
 from core_condition import CONDITIONS
 from core_gather import APP_DIR
-from core_markets import COMMODITY, CRYPTO, FX, US, display_code, format_price
+from core_markets import COMMODITY, CRYPTO, FX, US, display_code, format_price, is_fx
 from core_screening import (
     MARKET_ALIASES, MARKETS, Judgement, cap_currency, scan, sector_market, stock_conditions, summarize, target_codes,
 )
@@ -664,8 +664,11 @@ class ScreeningFrame(ttk.Frame):
     def _thumb_item(self, j: Judgement) -> ThumbItem:
         """サムネイルの格子の 1 銘柄(銘柄名・コード、点灯したシグナルと合図の日)。"""
         signals = "、".join(s.label for s in j.signals) or self._no_signal_text()
+        label = "レート" if is_fx(j.code) else "終値"
         return ThumbItem(j.code, f"{self._listed_value(j.code, '銘柄名')}({display_code(j.code)})",
-                         f"{signals}\n合図の日 {j.signal_date:%Y-%m-%d}")
+                         f"{signals}\n合図の日 {j.signal_date:%Y-%m-%d}",
+                         price=f"{label} {format_price(j.code, j.close)}",  # 前日比は終値の右に大きく
+                         change="" if math.isnan(j.change) else f"{j.change:+.2f}%")
 
     def _no_signal_text(self) -> str:
         """シグナルの行がない条件セットで、シグナルの列に出す文字。"""
