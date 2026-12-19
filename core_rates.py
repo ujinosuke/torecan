@@ -8,11 +8,11 @@
 形式: Shift-JIS。1 行目は表題、2 行目が見出し(基準日,1年,2年,…,40年)。基準日は和暦(R8.12.3 = 2026-12-03)。
 休日などで値がないところは "-" か空欄。
 
-保存は stock_database/R_JP10Y.csv など(キーは core_markets.JP_RATES)。列は株価の CSV と同じ
+保存は stock_database/R_JP10Y.tcan など(キーは core_markets.JP_RATES。形式は core_tcan.py)。列は株価と同じ
 (Date,Open,High,Low,Close,Volume)で、1 日 1 値なので Open・High・Low・Close はすべて同じ利回り(%)、
 Volume は 0。期間は株価と同じ 2016 年以降(core_gather.START_DATE)。
 
-差分更新: 保存済みの最終日が前月末以降なら、今月の CSV だけを読んで最終日より後を追記する。
+差分更新: 保存済みの最終日が前月末以降なら、今月の CSV だけを読んで最終日より後を足す。
 そうでなければ(初めて・久しぶり)全期間の CSV も読み、ファイルを作り直す。
 
 使い方:
@@ -27,7 +27,7 @@ from io import StringIO
 import pandas as pd
 import requests
 
-from core_gather import COLUMNS, START_DATE, csv_path_for, load_last_row
+from core_gather import COLUMNS, START_DATE, load_last_row, price_path_for, save, save_added
 from core_markets import JP_RATES, RATE_JP
 
 ALL_URL = "https://www.mof.go.jp/jgbs/reference/interest_rate/data/jgbcm_all.csv"
@@ -74,7 +74,7 @@ def fetch(url: str) -> pd.DataFrame:
 
 
 def to_daily(series: pd.Series) -> pd.DataFrame:
-    """利回りの列を、株価の CSV と同じ形(Open・High・Low・Close は同じ値、Volume は 0)にする。"""
+    """利回りの列を、株価と同じ形(Open・High・Low・Close は同じ値、Volume は 0)にする。"""
     series = series.dropna().round(4)
     daily = pd.DataFrame({column: series for column in ("Open", "High", "Low", "Close")})
     daily["Volume"] = 0
@@ -90,7 +90,7 @@ def update_jp_rates(codes: list[str] | None = None, today: date | None = None) -
     codes = [c for c in (codes or list(JP_RATES)) if c in JP_RATES]
     today = today or datetime.now(RATE_JP.timezone).date()
     previous_month_end = pd.Timestamp(today.replace(day=1) - timedelta(days=1))
-    last_rows = {code: load_last_row(csv_path_for(code)) for code in codes}
+    last_rows = {code: load_last_row(price_path_for(code)) for code in codes}
     full = any(last is None or last.name < previous_month_end for last in last_rows.values())
     try:
         table = fetch(MONTH_URL)
@@ -108,12 +108,12 @@ def update_jp_rates(codes: list[str] | None = None, today: date | None = None) -
             results[code] = f"[失敗] 国債金利情報に「{column}」の列がありません"
             continue
         daily = to_daily(table[column])
-        path, last = csv_path_for(code), last_rows[code]
+        path, last = price_path_for(code), last_rows[code]
         if full:  # 全期間を読んだときは作り直す(財務省の訂正も反映される)
             if daily.empty:
                 results[code] = "[失敗] データがありません"
                 continue
-            daily.to_csv(path)
+            save(path, daily)
             kind = "新規" if last is None else "再取得"
             results[code] = f"[{kind}] {len(daily)} 日分 ({daily.index[0]:%Y-%m-%d} - {daily.index[-1]:%Y-%m-%d})"
             continue
@@ -121,7 +121,7 @@ def update_jp_rates(codes: list[str] | None = None, today: date | None = None) -
         if added.empty:
             results[code] = "[最新] 更新分はありません"
         else:
-            added.to_csv(path, mode="a", header=False)
+            save_added(path, added)
             results[code] = f"[更新] {len(added)} 日分を追加 (- {added.index[-1]:%Y-%m-%d})"
     return results
 

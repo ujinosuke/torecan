@@ -22,7 +22,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import pandas as pd
 
-from core_gather import GatherBusy, GatherCancelled, csv_path_for, gather
+from core_gather import GatherBusy, GatherCancelled, price_path_for, gather
 from core_listup_us import apply_user_symbols
 from core_markets import display_code
 from core_stocks import load_listed
@@ -122,7 +122,7 @@ def import_groups(parent, app_name: str, listed: pd.DataFrame, saved: list[dict]
     if not items and not problems:
         on_status(f"{Path(path).name} に銘柄のコードがありません。")
         return None
-    resolver = [code_resolver(set(listed.index), lambda code: csv_path_for(code).exists())]
+    resolver = [code_resolver(set(listed.index), lambda code: price_path_for(code).exists())]
 
     def plan_for(group: str):
         return plan_import(items, problems, saved, marks, group, resolver[0])
@@ -138,7 +138,7 @@ def import_groups(parent, app_name: str, listed: pd.DataFrame, saved: list[dict]
     if dialog.register:
         registered, new_listed = register_user_symbols(parent, app_name, unknown, on_status)
         if registered:  # 一覧が増えたので、コードを解釈し直して予定を作り直す
-            resolver[0] = code_resolver(set(new_listed.index), lambda code: csv_path_for(code).exists())
+            resolver[0] = code_resolver(set(new_listed.index), lambda code: price_path_for(code).exists())
             plan = plan_for(dialog.group)
     if plan.empty:
         on_status("取り込む銘柄はありませんでした(見つからないティッカーは、Yahoo にもありませんでした)。")

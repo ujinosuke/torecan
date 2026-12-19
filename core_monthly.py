@@ -1,16 +1,16 @@
-"""月足を 20 年分(240 本)取得し、日足とは別の CSV に保存する(pico_26121902_monthly_20years.md)。
+"""月足を 20 年分(240 本)取得し、日足とは別のファイルに保存する(pico_26121902_monthly_20years.md)。
 
 日足(stock_database。2016 年 1 月から)を月足にまとめると 130 本ほどしかなく、月足の 200 本移動平均線が出ない。
-そこで月足だけを Yahoo から 20 年分取り、monthly_database フォルダに保存する(ファイル名は日足と同じ。T7203.csv、
-U_AAPL.csv など)。日足の CSV と、日足の取得・更新の処理(core_gather.py)は変えない。
+そこで月足だけを Yahoo から 20 年分取り、monthly_database フォルダに保存する(ファイル名は日足と同じ。T7203.tcan、
+U_AAPL.tcan など。形式は日足と同じ TCAN 形式で、時間足だけ 1 か月。core_tcan.py)。
 
 チャート(gui_chart.py)の月足は、今までどおり日足から作った足を使い、日足が始まる月より前の足だけを、
-この CSV から足す(monthly_bars)。月足の CSV がない・取れない銘柄は、今までどおり日足だけで表示する。
+このファイルから足す(monthly_bars)。月足のファイルがない・取れない銘柄は、今までどおり日足だけで表示する。
 
 更新(core_update.py のデータ更新・自動取得で、日足の後に呼ぶ。update_monthly):
-    月足の CSV を取り直すのは、次のどれかの銘柄だけ(取り直すときは毎回 20 年分をまるごと取る)。
-        - 月足の CSV がない
-        - 日足の最終日の月が、月足の CSV の最後の足の月より新しい(新しい月に入った)
+    月足を取り直すのは、次のどれかの銘柄だけ(取り直すときは毎回 20 年分をまるごと取る)。
+        - 月足のファイルがない
+        - 日足の最終日の月が、月足のファイルの最後の足の月より新しい(新しい月に入った)
         - 今回の日足の更新で、日足を全期間取り直した(株式分割などで過去の値が変わった)
     日足がない銘柄・日足の最終日が 2 週間より前の銘柄(上場廃止・売買停止など)は取らない。
     月の途中の足は、取った時点のもの(チャートでは日足から作るので、表示には使わない)。
@@ -36,11 +36,13 @@ from pathlib import Path
 import pandas as pd
 import yfinance as yf
 
+import core_tcan
+
 from core_gather import (
-    BATCH_INTERVAL, BATCH_SIZE, COLUMNS, PRICE_COLUMNS, RATE_SCALE_LIMIT, GatherCancelled, csv_path_for, load_last_row,
+    BATCH_INTERVAL, BATCH_SIZE, COLUMNS, PRICE_COLUMNS, RATE_SCALE_LIMIT, GatherCancelled, price_path_for, load_last_row,
     short_reason,
 )
-from core_markets import RATE_JP, csv_name, is_synthetic, market_of, parse_code, yahoo_ticker
+from core_markets import RATE_JP, price_file_name, is_synthetic, market_of, parse_code, yahoo_ticker
 from core_settings import data_root
 
 log = logging.getLogger("core_monthly")
@@ -64,8 +66,8 @@ def resample(daily: pd.DataFrame, rule: str | None) -> pd.DataFrame:
 
 
 def monthly_path_for(code: str) -> Path:
-    """銘柄の月足 CSV("7203" -> monthly_database/T7203.csv)。"""
-    return MONTHLY_DATABASE_DIR / csv_name(code)
+    """銘柄の月足のファイル("7203" -> monthly_database/T7203.tcan)。"""
+    return MONTHLY_DATABASE_DIR / price_file_name(code)
 
 
 def supported(code: str) -> bool:
@@ -85,7 +87,7 @@ def load_monthly(code: str) -> pd.DataFrame | None:
     if not path.exists():
         return None
     try:
-        df = pd.read_csv(path, index_col="Date", parse_dates=["Date"])
+        df = core_tcan.read(path)
     except (OSError, ValueError, KeyError):
         return None
     return df if not df.empty else None
@@ -94,8 +96,8 @@ def load_monthly(code: str) -> pd.DataFrame | None:
 def monthly_bars(code: str, daily_bars: pd.DataFrame, monthly: pd.DataFrame | None = None) -> pd.DataFrame:
     """日足から作った月足(daily_bars)の前に、保存した月足のうち日足が始まる月より前の足を足す。
 
-    月足の CSV がなければ daily_bars のまま。日足の範囲の足は変えない(日足と同じ値のまま)。
-    monthly を渡せば、CSV を読まずにそれを使う(チャートは銘柄を開いたときに 1 回だけ読む)。
+    月足のファイルがなければ daily_bars のまま。日足の範囲の足は変えない(日足と同じ値のまま)。
+    monthly を渡せば、ファイルを読まずにそれを使う(チャートは銘柄を開いたときに 1 回だけ読む)。
     """
     monthly = load_monthly(code) if monthly is None else monthly
     if monthly is None or daily_bars.empty:
@@ -143,12 +145,12 @@ class MonthlyResult:
 
 
 def needs_update(code: str, refetched: bool = False, today: date | None = None) -> bool:
-    """月足を取り直すか(CSV がない・日足が新しい月に入った・日足を取り直した)。
+    """月足を取り直すか(ファイルがない・日足が新しい月に入った・日足を取り直した)。
 
     日足がない銘柄と、日足の最終日が STALE_DAYS 日より前の銘柄(上場廃止・売買停止など)は取らない
     (取れない銘柄を、更新のたびに問い合わせないため)。
     """
-    daily_last = load_last_row(csv_path_for(code))
+    daily_last = load_last_row(price_path_for(code))
     if daily_last is None or ((today or date.today()) - daily_last.name.date()).days > STALE_DAYS:
         return False
     if refetched:
@@ -178,7 +180,7 @@ def fetch(codes: list[str], on_progress: Callable[[int, int], None] | None = Non
             if df.empty:
                 result.failed[code] = "月足を取得できません"
                 continue
-            df.to_csv(monthly_path_for(code))
+            core_tcan.write(monthly_path_for(code), df, core_tcan.TF_MONTH)
             result.saved.append(code)
         if on_progress is not None:
             on_progress(min(i + BATCH_SIZE, len(codes)), len(codes))

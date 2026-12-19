@@ -66,7 +66,7 @@ import numpy as np
 import pandas as pd
 
 from core_condition import CONDITION_TYPES, Condition, pivots
-from core_gather import BASE_DIR, csv_path_for, load_saved
+from core_gather import BASE_DIR, price_path_for, load_saved
 from core_indicators import Param, atr, resolve_params
 
 
@@ -954,7 +954,7 @@ def main() -> int:
     if unknown:
         print(f"ストラテジーがありません: {', '.join(unknown)}(一覧: python core_strategies.py)")
         return 1
-    bars = load_saved(csv_path_for(code))
+    bars = load_saved(price_path_for(code))
     if bars is None:
         print(f"{code} のデータがありません。先に python core_gather.py {code} を実行してください。")
         return 1

@@ -59,7 +59,7 @@ from gui_help import attach_headings
 from gui_menu import bind_tree, popup_stock_menu
 from gui_chart import BUY_COLOR, DOWN_COLOR, SELL_COLOR, UP_COLOR, ChartFrame, TradeMark
 from core_settings import app_title
-from core_gather import BASE_DIR, csv_path_for, load_saved
+from core_gather import BASE_DIR, price_path_for, load_saved
 from core_stocks import load_listed, stock_index
 from core_strategies import FILL_MODES, Strategy, all_strategies
 from gui_widgets import StockSearchBox
@@ -553,7 +553,7 @@ class TrainerFrame(ttk.Frame):
         if self.session is not None and not self.session.finished:
             self.message_var.set("訓練中は銘柄を変えられません。先に「終了してレポート」を押してください。")
             return
-        daily = load_saved(csv_path_for(code))
+        daily = load_saved(price_path_for(code))
         if daily is None or len(daily.dropna()) <= MIN_HISTORY:
             self.message_var.set(f"{code} の株価データがない、または短すぎます。先に python core_gather.py {code} を実行してください。")
             return

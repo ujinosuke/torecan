@@ -6,7 +6,7 @@
     1. 優先の銘柄の株価      ウォッチリストの全グループの銘柄 + 保有一覧の銘柄(重複なし。更新の対象にある銘柄だけ)
     2. 優先の銘柄の会社指標  そのうち東証・米国の株式で、未取得・取得から refresh_days 日より古い・失敗した銘柄
     3. 残りの株価            プライム → 残りの東証 → 米国・金利・FX・コモディティ・暗号通貨(渡された順)
-    3'. 月足(20 年分)       取り直しが必要な銘柄だけ(core_monthly.update_monthly。CSV がない・新しい月に入った・
+    3'. 月足(20 年分)       取り直しが必要な銘柄だけ(core_monthly.update_monthly。ファイルがない・新しい月に入った・
                              日足を取り直した銘柄)。取れなくてもデータ更新の失敗には数えない(pico_26121902)
     4. 残りの会社指標        東証の株式(ETF・REIT などを除く)と米国の株式(指数を除く)のうち、未取得・古い・
                              失敗した銘柄を、取得日時の古い順に update_limit 銘柄まで(東証・米国あわせて。
@@ -48,6 +48,7 @@ import os
 import sys
 import threading
 import time
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -56,12 +57,13 @@ from pathlib import Path
 import pandas as pd
 
 import core_fundamentals
+import core_tcan
 import core_monthly
 from core_asset_value import load_holdings
 from core_fundamentals import FetchResult
 from core_gather import (
-    GATHER_LOCK, GatherBusy, GatherCancelled, Gatherer, commodity_codes, csv_path_for, gather,
-    latest_listed_stocks_csv, listed_codes, load_saved, rate_codes,
+    GATHER_LOCK, GatherBusy, GatherCancelled, Gatherer, commodity_codes, price_path_for, gather,
+    latest_listed_stocks_csv, listed_codes, load_last_date, rate_codes,
 )
 from core_markets import CRYPTO, FX, JP, SYNTHETICS, US
 from core_settings import APP_DIR, acquire_lock, load_settings, release_lock
@@ -327,10 +329,10 @@ def keep_awake():
 
 def is_stale(code: str, today: date | None = None) -> bool:
     """保存済みの株価の最終日が STALE_DAYS 日より前か(上場廃止・売買停止など)。データがなければ False。"""
-    daily = load_saved(csv_path_for(code))
-    if daily is None or daily.empty:
+    last = load_last_date(price_path_for(code))  # ファイルの先頭(FileHeader)だけを読む
+    if last is None:
         return False
-    return (today or date.today()) - daily.index[-1].date() > timedelta(days=STALE_DAYS)
+    return (today or date.today()) - last.date() > timedelta(days=STALE_DAYS)
 
 
 def summarize(stage: str, result: UpdateResult, stale: Callable[[str], bool] = is_stale) -> dict:
@@ -519,7 +521,20 @@ def _self_test() -> None:
     record = summarize("jp", done, stale=lambda code: code in ("2065", "7203"))
     assert exit_code_of({**record, "stopped": ""}) == EXIT_OK  # 古い銘柄の失敗だけなら成功
     assert "古い銘柄" in describe_record({**record, "stage": "jp", "status": "ok"})
-    assert is_stale("2065", date(2026, 12, 12)) and not is_stale("7203", date(2026, 12, 12))
+    # 最終日が古い銘柄の判定(実データに頼らず、一時フォルダの株価ファイルで確かめる)
+    global price_path_for
+    real_path_for = price_path_for
+    with tempfile.TemporaryDirectory() as directory:
+        price_path_for = lambda code: Path(directory) / f"{code}.tcan"  # noqa: E731
+        try:
+            for code, last in (("2065", "2026-11-06"), ("7203", "2026-12-11")):
+                bars = pd.DataFrame({"Open": [1.0], "High": [1.0], "Low": [1.0], "Close": [1.0], "Volume": [0]},
+                                    index=pd.to_datetime([last]))
+                core_tcan.write(price_path_for(code), bars)
+            assert is_stale("2065", date(2026, 12, 12)) and not is_stale("7203", date(2026, 12, 12))
+            assert not is_stale("9999", date(2026, 12, 12))  # データがなければ古くない扱い
+        finally:
+            price_path_for = real_path_for
     assert "取得せず" in describe_record({"stage": "jp", "status": "busy", "error": "更新中"})
     print("core_update: すべての確認に通りました。")
 

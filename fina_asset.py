@@ -67,7 +67,7 @@ from core_asset_value import (
     record_snapshot, value_all,
 )
 from core_dividend import FETCH_INTERVAL, DividendCache, fetch_dividend
-from core_gather import csv_path_for
+from core_gather import price_path_for
 from core_stocks import load_listed, normalize, stock_index
 from core_watchlist import watched_codes
 from gui_chart import ChartFrame, TradeMark  # gui_chart を読み込むと、matplotlib の日本語フォントも設定される
@@ -1900,7 +1900,7 @@ class AssetApp(ttk.Frame):
         if instrument.asset_class != AssetClass.JP_STOCK:
             self.set_message("この資産クラスのチャートは未対応です。")
             return
-        if not csv_path_for(instrument.code).exists():
+        if not price_path_for(instrument.code).exists():
             self.set_message(f"{instrument.code} {instrument.name} の株価データがありません。"
                              f"先に python core_gather.py {instrument.code} を実行してください。")
             return

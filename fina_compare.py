@@ -120,7 +120,7 @@ from core_fundamentals import (
     metrics, save_fundamentals, supported,
 )
 from core_asset_value import HoldingInfo, asset_mtime, load_holdings
-from core_gather import BASE_DIR, csv_path_for, load_saved, resolve_code
+from core_gather import BASE_DIR, price_path_for, load_saved, resolve_code
 from core_markets import JP, RATES, display_code, format_change, format_price, is_rate, market_of
 from core_stocks import load_listed, stock_index
 from core_watchlist import (
@@ -863,8 +863,8 @@ class CompareApp(ttk.Frame):
         """異常値を除いた日足(読み込んだものは覚えておく)。株価データがなければ None。"""
         if code not in self.dailies:
             try:
-                daily = load_saved(csv_path_for(code))
-            except (OSError, ValueError, KeyError):  # 壊れた CSV は、データなしとして扱う
+                daily = load_saved(price_path_for(code))
+            except (OSError, ValueError, KeyError):  # 壊れたファイルは、データなしとして扱う
                 daily = None
             if daily is not None and "Close" in daily and len(daily.dropna(subset=["Close"])):
                 daily, dropped = drop_glitches(daily.dropna(subset=["Close"]))
@@ -1110,7 +1110,7 @@ class CompareApp(ttk.Frame):
             window.lift()
             window.focus_force()
             return
-        if not csv_path_for(code).exists():
+        if not price_path_for(code).exists():
             # 空のウィンドウを開かないよう、先に確かめて理由を出す
             self.status_var.set(
                 f"{f'{code} {self.stock_name(code)}'.strip()} の株価データがありません。"
@@ -1901,7 +1901,7 @@ class RateView(ttk.Frame):
         codes = self.codes()
         series = {}
         for code in codes:
-            daily = load_saved(csv_path_for(code))
+            daily = load_saved(price_path_for(code))
             if daily is not None:
                 series[code] = daily["Close"].dropna()
         for ax in (self.ax, self.ax_spread):

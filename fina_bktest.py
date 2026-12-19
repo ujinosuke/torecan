@@ -51,7 +51,7 @@ import pandas as pd
 from gui_theme import apply_theme
 from gui_chart import ChartFrame, TradeMark
 from core_settings import app_title
-from core_gather import START_DATE, csv_path_for, load_saved
+from core_gather import START_DATE, price_path_for, load_saved
 from core_stocks import load_listed, stock_index
 from core_strategies import FILL_CLOSE, FILL_MODES, Exit, Strategy, Trade, all_strategies
 from gui_help import attach as attach_help, attach_headings
@@ -143,7 +143,7 @@ def market_group(market: str) -> str:
 
 def load_bars(code: str) -> pd.DataFrame | None:
     """保存済みの日足。終値がない足は除く。データがなければ None。"""
-    daily = load_saved(csv_path_for(code))
+    daily = load_saved(price_path_for(code))
     return None if daily is None else daily.dropna(subset=["Close"])
 
 

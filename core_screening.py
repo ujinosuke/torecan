@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 
 from core_fundamentals import is_target, screening_values
-from core_gather import csv_path_for, load_saved
+from core_gather import price_path_for, load_saved
 from core_markets import COMMODITY, CRYPTO, FX, JP, US, US_INDEX_MARKET, market_of
 from core_strategies import (
     BUILTIN_SETS, CAP_METRIC, SECTOR_JP, SECTOR_US, ConditionSet, RuleStrategy, SectorRule, all_strategies,
@@ -152,7 +152,7 @@ def judge(condition_set: ConditionSet, code: str) -> Judgement:
     別のプロセスで動かすので、1 銘柄の失敗で全体が止まらないよう、例外は結果として返す。
     """
     try:
-        daily = load_saved(csv_path_for(code))
+        daily = load_saved(price_path_for(code))
         if daily is None or daily.dropna().empty:
             return Judgement(code, error=NO_DATA)
         daily = daily.dropna()
@@ -197,7 +197,7 @@ def judge(condition_set: ConditionSet, code: str) -> Judgement:
         base["market_cap"] = math.nan if cap is None or not math.isfinite(cap) else float(cap) / 1e8
         return Judgement(**base, matched=matched, signals=tuple(signals), reasons=tuple(reasons),
                          no_fundamentals=no_fundamentals, metric_values=tuple(metric_values))
-    except Exception as e:  # noqa: BLE001  壊れた CSV など、理由を問わず次の銘柄へ進む
+    except Exception as e:  # noqa: BLE001  壊れたファイルなど、理由を問わず次の銘柄へ進む
         return Judgement(code, error=f"{type(e).__name__}: {e}")
 
 

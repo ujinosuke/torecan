@@ -19,7 +19,7 @@ core_chartstore.py はチャートの「状態」(表示の設定と図形)の J
 キャッシュ:
     保存先は cache/thumbnails/(git 管理外)。ファイル名は
         <コード>_<データの最終日>_<合図の日>_<描き方のハッシュ>.png
-    描き方のハッシュは、期間・色・ボリンジャーの有無・描き方の版(STYLE_VERSION)・株価 CSV の更新時刻から作る。
+    描き方のハッシュは、期間・色・ボリンジャーの有無・描き方の版(STYLE_VERSION)・株価ファイルの更新時刻から作る。
     データを更新したり設定を変えたりすると名前が変わるので、古い PNG は使われない。
     新しく作ったときは、同じ銘柄の古い PNG(データの最終日か描き方が違うもの)を消す(フォルダが増え続けないように)。
     合図の日だけが違うもの(スクリーニングの ▼ あり と、ウォッチリストの印なし など)は残す(互いに消し合わないように)。
@@ -58,7 +58,7 @@ from matplotlib.patches import FancyArrowPatch, Polygon, Rectangle
 from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from core_chartstore import channel_lines, load_chart
-from core_gather import csv_path_for, load_last_row, load_saved
+from core_gather import price_path_for, load_last_row, load_saved
 from core_indicators import BollingerBands, SMAEssential4, VolumeMA
 from core_markets import has_volume, is_rate
 from core_monthly import monthly_bars, monthly_path_for, resample
@@ -121,7 +121,7 @@ def current_style(settings: Settings | None = None) -> ThumbnailStyle:
 def _file_name(code: str, last_date: pd.Timestamp, signal_date: pd.Timestamp | None, style: ThumbnailStyle,
                data_mtime: int) -> str:
     signal = f"{signal_date:%Y%m%d}" if signal_date is not None else "none"
-    # CSV の更新時刻も混ぜる(同じ最終日のまま、データを取り直したときにも作り直す)
+    # 株価ファイルの更新時刻も混ぜる(同じ最終日のまま、データを取り直したときにも作り直す)
     digest = hashlib.sha1(f"{style.digest()}|{data_mtime}".encode()).hexdigest()[:10]
     return f"{code}_{last_date:%Y%m%d}_{signal}_{digest}.png"
 
@@ -136,11 +136,11 @@ def _mtime_ns(path: Path | None) -> int:
 def cached_path(code: str, signal_date: pd.Timestamp | None, style: ThumbnailStyle | None = None) -> Path | None:
     """今のデータと描き方で使うファイルの場所(まだ作っていなくても返す)。データがない銘柄は None。
 
-    株価 CSV の最後の行だけを読むので速い。
+    株価ファイルの最後の足だけを読むので速い。
     ユーザー設定のサムネイル(style.user_mode)は、合図の日の代わりに u1・u3 の印を入れ、ハッシュにチャートの状態
-    (表示の設定と図形)と月足の CSV の更新時刻も混ぜる(図形を描き直すと、別の名前になって作り直す)。
+    (表示の設定と図形)と月足のファイルの更新時刻も混ぜる(図形を描き直すと、別の名前になって作り直す)。
     """
-    csv_path = csv_path_for(code)
+    csv_path = price_path_for(code)
     last = load_last_row(csv_path)
     if last is None:
         return None
@@ -164,7 +164,7 @@ def make_thumbnail(code: str, signal_date: pd.Timestamp | None, style: Thumbnail
         return None
     if path.exists() and not force:
         return path
-    daily = load_saved(csv_path_for(code))
+    daily = load_saved(price_path_for(code))
     if daily is None or daily.dropna().empty:
         return None
     THUMBNAIL_DIR.mkdir(parents=True, exist_ok=True)
@@ -188,7 +188,7 @@ def thumbnail_job(style: ThumbnailStyle, item: tuple[str, pd.Timestamp | None]) 
     code, signal_date = item
     try:
         path = make_thumbnail(code, signal_date, style)
-    except Exception:  # noqa: BLE001  壊れた CSV など。その銘柄は画像なしにして次へ進む
+    except Exception:  # noqa: BLE001  壊れたファイルなど。その銘柄は画像なしにして次へ進む
         path = None
     return code, None if path is None else str(path)
 
@@ -237,7 +237,7 @@ def make_thumbnails(items: Iterable[tuple[str, pd.Timestamp | None]],
             break
         try:
             path = make_thumbnail(code, signal_date, style)
-        except Exception:  # noqa: BLE001  壊れた CSV など。その銘柄は画像なしにして次へ進む
+        except Exception:  # noqa: BLE001  壊れたファイルなど。その銘柄は画像なしにして次へ進む
             path = None
         if path is not None:
             paths[code] = path
@@ -577,7 +577,7 @@ def _main(codes: list[str]) -> None:
     """確かめ用: 各銘柄の 5 本前の足を合図の日として作り、出力先と時間を表示する。2 回作ってキャッシュを確かめる。"""
     items = []
     for code in codes:
-        daily = load_saved(csv_path_for(code))
+        daily = load_saved(price_path_for(code))
         if daily is None:
             print(f"{code}: データがありません")
             continue

@@ -3,7 +3,7 @@
 設計は fina_compare_design.md、仕様は compare-extension-spec.md を参照。
 
 テクニカル指標
-    保存済みの日足 CSV(stock_database)から計算する(外部からは取得しない)。
+    保存済みの日足(stock_database)から計算する(外部からは取得しない)。
     価格は終値(Close)だけを使う。例外は 52 週高値・安値(高値・安値)と ATR(高値・安値・終値)。
 相関・ベータ
     2 銘柄ごとに、両方に値がある日だけで終値をそろえ、前日比リターンの相関係数・ベータを出す。
@@ -13,7 +13,7 @@
     売上高・営業利益・純利益を読む(financials_from)。取得・保存は core_fundamentals が行う。
 
 使い方(他のプログラムから):
-    daily = core_gather.load_saved(csv_path_for("7203"))
+    daily = core_gather.load_saved(price_path_for("7203"))
     tech = technical_metrics(daily, bench_close)
     corr = pair_correlation(close_a, close_b, window=250)
 """
@@ -98,7 +98,7 @@ def drop_glitches(daily: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
 class TechMetrics:
     """1 銘柄のテクニカル指標。values は 列の名前 -> 値(計算できない値は None)。"""
     values: dict[str, float | None] = field(default_factory=dict)
-    base_date: str = ""      # 計算の基準日(CSV の最終日)
+    base_date: str = ""      # 計算の基準日(日足の最終日)
     extras: dict[str, float | None] = field(default_factory=dict)  # Excel 出力用の補助の値(円)
     error: str = ""          # 計算できなかった理由(株価データがない、など)
 
@@ -314,7 +314,7 @@ def indexed(values: list[float | None]) -> tuple[list[float | None], str]:
 
 def _self_test() -> None:
     """計算を確かめる(python core_compare.py で実行。保存済みの株価データを使う)。"""
-    from core_gather import csv_path_for, load_saved
+    from core_gather import price_path_for, load_saved
 
     index = pd.bdate_range("2024-01-01", periods=300)
     rng = np.random.default_rng(0)
@@ -355,8 +355,8 @@ def _self_test() -> None:
     assert financials.error == "" and financials_from(None) is None
     assert financials_from(Fundamentals("1", error="取れません")).error == "取れません"
 
-    daily, _ = drop_glitches(load_saved(csv_path_for("7203")))
-    bench, bench_dropped = drop_glitches(load_saved(csv_path_for("1306")))
+    daily, _ = drop_glitches(load_saved(price_path_for("7203")))
+    bench, bench_dropped = drop_glitches(load_saved(price_path_for("1306")))
     print("1306 の異常値として除いた日:", bench_dropped)
     tech = technical_metrics(daily, bench["Close"])
     assert not tech.error, tech.error

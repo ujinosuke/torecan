@@ -1,17 +1,18 @@
-"""yfinance で銘柄の日足データ(OHLCV)を取得し、CSV に保存する。
+"""yfinance で銘柄の日足データ(OHLCV)を取得し、TCAN 形式(core_tcan.py。バイナリ)のファイルに保存する。
 
 listed_stocks フォルダの最新の銘柄一覧 CSV(例: T2610.csv)に載っている全銘柄(PRO Market を除く)について、
 2016年1月以降の日足データを stock_database フォルダに保存する。
-保存先のファイル名は、例えば 1234.T なら T1234.csv となる。
-既にデータがある銘柄は、保存済みの最終日以降の更新分だけを取得して、ファイルの末尾に追記する。
+保存先のファイル名は、例えば 1234.T なら T1234.tcan となる。
+既にデータがある銘柄は、保存済みの最終日以降の更新分だけを取得して、ファイルの末尾に足す
+(ファイル全体を一時ファイルに書いてから置き換えるので、途中で止まっても前のファイルは壊れない)。
 
 速く取得するため、複数の銘柄をまとめて(BATCH_SIZE 銘柄ずつ)yfinance に問い合わせる。
 
 ToreCan.py(ホーム画面)からも、別スレッドで実行する(進み具合の通知と中止ができる)。
-同じ CSV に 2 か所から書き込まないよう、実行中はルートに gather.lock を置き、同時には実行しない。
+同じファイルに 2 か所から書き込まないよう、実行中はルートに gather.lock を置き、同時には実行しない。
 
 米国株・米国指数(core_markets.py)も同じ流れで取得する。銘柄キーは U_AAPL・U_GSPC の形で、
-保存先は stock_database/U_AAPL.csv。対象は米国の銘柄一覧(U2612.csv など。core_listup_us.py で作る)。
+保存先は stock_database/U_AAPL.tcan。対象は米国の銘柄一覧(U2612.csv など。core_listup_us.py で作る)。
 当日の足が確定したかは、市場ごとの時刻(東証は日本時間、米国は東部時間)で判定する。
 
 使い方:
@@ -24,7 +25,7 @@ ToreCan.py(ホーム画面)からも、別スレッドで実行する(進み具�
     python core_gather.py --commodities # コモディティ(金・原油などの先物 19 本)を取得・更新
     python core_gather.py --crypto     # 暗号通貨の一覧(K2612.csv など)の全組み合わせを取得・更新
 
-金利(国債の利回り。core_markets.py の「金利」)も同じ CSV の形で保存する(Close に利回り %)。
+金利(国債の利回り。core_markets.py の「金利」)も同じ形で保存する(Close に利回り %)。
 米国債(R_US...)は yfinance の金利指数(^TNX など)をここで取り、日本国債(R_JP...)は core_rates.py が
 財務省の国債金利情報から取る(gather に渡せば振り分ける)。
 
@@ -50,13 +51,15 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import yfinance as yf
 
+import core_tcan
+
 try:  # 古い yfinance(0.2 系)は、取得できなかった銘柄のエラーを shared._ERRORS に残す
     import yfinance.shared as yf_shared
 except ImportError:
     yf_shared = None
 
 from core_markets import (
-    COMMODITY, CRYPTO, FX, JP, RATE_JP, RATE_MARKETS, SYNTHETICS, US, Market, code_of_csv, csv_name, csv_pattern, display_code,
+    COMMODITY, CRYPTO, FX, JP, RATE_JP, RATE_MARKETS, SYNTHETICS, US, Market, code_of_file, price_file_name, price_pattern, display_code,
     is_synthetic, market_codes, market_of, parse_code, session_of, yahoo_ticker,
 )
 from core_settings import APP_DIR, acquire_lock, data_root, release_lock
@@ -154,16 +157,16 @@ def listed_codes(listed_csv: Path) -> list[str]:
 def resolve_code(text: str) -> str:
     """入力された銘柄を銘柄キーにする(core_markets.parse_code)。
 
-    "AAPL" のように U_ を付けずに入れたティッカーは、東証にその CSV がなく米国にあれば、米国の銘柄とみなす。
+    "AAPL" のように U_ を付けずに入れたティッカーは、東証にその株価データがなく米国にあれば、米国の銘柄とみなす。
     "US10Y" のように R_ を付けずに入れた金利、"USDJPY" のように F_ を付けずに入れた FX、"GC" のように C_ を付けずに
-    入れたコモディティ、"BTCJPY" のように K_ を付けずに入れた暗号通貨も、その CSV があればそのキーにする。
+    入れたコモディティ、"BTCJPY" のように K_ を付けずに入れた暗号通貨も、その株価データがあればそのキーにする。
     探す順は 東証 → 米国 → 金利 → FX → コモディティ → 暗号通貨("CL" は米国の Colgate-Palmolive。WTI原油は CL=F・C_CL)。
     """
     code = parse_code(text)
-    if code and not csv_path_for(code).exists():
+    if code and not price_path_for(code).exists():
         for prefix in ("U_", "R_", "F_", "C_", "K_"):
             other = parse_code(f"{prefix}{code}")
-            if csv_path_for(other).exists():
+            if price_path_for(other).exists():
                 return other
     return code
 
@@ -178,32 +181,48 @@ def commodity_codes() -> list[str]:
     return market_codes(COMMODITY)
 
 
-def csv_path_for(code: str) -> Path:
-    """銘柄の株価 CSV("7203" -> T7203.csv、"U_AAPL" -> U_AAPL.csv)。"""
-    return STOCK_DATABASE_DIR / csv_name(code)
+def price_path_for(code: str) -> Path:
+    """銘柄の株価ファイル("7203" -> T7203.tcan、"U_AAPL" -> U_AAPL.tcan)。"""
+    return STOCK_DATABASE_DIR / price_file_name(code)
 
 
-def load_saved(csv_path: Path) -> pd.DataFrame | None:
-    """保存済みの日足データ全体を読み込む(チャート表示などで使う)。"""
-    if not csv_path.exists():
+def load_saved(path: Path) -> pd.DataFrame | None:
+    """保存済みの日足データ全体を読み込む(チャート表示などで使う)。ファイルがない・空なら None。
+
+    壊れたファイルは core_tcan.TcanError(ValueError の仲間)。
+    """
+    if not path.exists():
         return None
-    df = pd.read_csv(csv_path, index_col="Date", parse_dates=["Date"])
+    df = core_tcan.read(path)
     return df if not df.empty else None
 
 
-def load_last_row(csv_path: Path) -> pd.Series | None:
-    """保存済みデータの最終行だけを読み込む。ファイル全体を読まないので速い。"""
-    if not csv_path.exists():
+def load_last_row(path: Path) -> pd.Series | None:
+    """保存済みデータの最後の足だけを読み込む(name が日付)。ファイルがない・空・壊れていれば None。"""
+    if not path.exists():
         return None
-    with open(csv_path, "rb") as f:
-        f.seek(0, 2)
-        f.seek(max(f.tell() - 1024, 0))
-        lines = f.read().decode("utf-8").splitlines()
-    fields = lines[-1].split(",") if lines else []
-    if len(fields) != len(COLUMNS) + 1 or fields[0] == "Date":
-        return None  # 見出ししかない、または壊れている
-    values = [float(v) for v in fields[1:]]
-    return pd.Series(values, index=COLUMNS, name=pd.Timestamp(fields[0]))
+    try:
+        return core_tcan.last_row(path)
+    except (OSError, ValueError):
+        return None
+
+
+def load_last_date(path: Path) -> pd.Timestamp | None:
+    """保存済みデータの最終日(ファイルの先頭の FileHeader だけを読むので速い)。なければ None。"""
+    try:
+        return core_tcan.read_info(path).last
+    except (OSError, ValueError):
+        return None
+
+
+def save(path: Path, df: pd.DataFrame) -> None:
+    """日足を保存する(全体を書き直す)。"""
+    core_tcan.write(path, df, core_tcan.TF_DAY)
+
+
+def save_added(path: Path, added: pd.DataFrame) -> None:
+    """保存済みの日足の後ろに、新しい足を足す。"""
+    core_tcan.append(path, added, core_tcan.TF_DAY)
 
 
 def clean(raw: pd.DataFrame, market: Market = JP, session: tuple[ZoneInfo, int] | None = None) -> pd.DataFrame:
@@ -275,7 +294,15 @@ def download(codes: list[str], start: str) -> tuple[dict[str, pd.DataFrame], dic
 
 
 def same_prices(a: pd.Series, b: pd.Series) -> bool:
-    return all(abs(a[c] - b[c]) <= max(abs(a[c]), 1) * 1e-6 for c in COLUMNS)
+    """保存済みの足と、取り直した足が同じか(株式分割などで過去の値が変わっていないか)。
+
+    価格は float32 で保存することがある(有効数字 約 7 桁)ので、相対で 1e-6 までの違いは同じとみなす。
+    出来高は 16bit に丸めて保存しているので、両方を同じように丸めてから比べる。
+    """
+    if not all(abs(a[c] - b[c]) <= max(abs(a[c]), 1) * 1e-6 for c in PRICE_COLUMNS):
+        return False
+    va, vb = core_tcan.decode_volume(core_tcan.encode_volume([a["Volume"], b["Volume"]]))
+    return va == vb
 
 
 def in_batches(codes: list[str]):
@@ -296,7 +323,7 @@ class Gatherer:
 
     on_progress を渡すと、まとめた問い合わせのたびに (処理済みの銘柄数, 全体の銘柄数) を渡して呼ぶ
     (渡さなければ、今までどおり進み具合を表示する)。cancel が立っていたら、次の問い合わせの前で止める
-    (GatherCancelled)。問い合わせの切れ目で止めるので、CSV の書き込みの途中では止まらない。
+    (GatherCancelled)。問い合わせの切れ目で止めるので、ファイルの書き込みの途中では止まらない。
     """
 
     def __init__(self, on_progress: Callable[[int, int], None] | None = None,
@@ -342,7 +369,7 @@ class Gatherer:
                 if df.empty:
                     self._fail(code, "データを取得できません")
                     continue
-                df.to_csv(csv_path_for(code))
+                save(price_path_for(code), df)
                 self.results[code] = (
                     f"[{reason}] {len(df)} 日分 ({df.index[0]:%Y-%m-%d} - {df.index[-1]:%Y-%m-%d})"
                 )
@@ -370,7 +397,7 @@ class Gatherer:
                         if added.empty:
                             self.results[code] = "[最新] 更新分はありません"
                         else:
-                            added.to_csv(csv_path_for(code), mode="a", header=False)
+                            save_added(price_path_for(code), added)
                             self.results[code] = f"[更新] {len(added)} 日分を追加 (- {added.index[-1]:%Y-%m-%d})"
                 self._progress()
 
@@ -410,14 +437,14 @@ def gather(codes: list[str], on_progress: Callable[[int, int], None] | None = No
 
 
 def build_synthetic(code: str) -> str:
-    """合成の指標(core_markets.SYNTHETICS)の CSV を、保存済みの 2 つの株価 CSV から作り直す。結果のメッセージを返す。
+    """合成の指標(core_markets.SYNTHETICS)の株価を、保存済みの 2 つの株価データから作り直す。結果のメッセージを返す。
 
     始値・高値・安値・終値をそれぞれ 分子 ÷ 分母 で計算し、両方に値がある日だけを残す(欠けた日は作らない)。
     割った値では高値・安値の大小が入れ替わることがあるので、4 つの値の最大・最小を高値・安値にする。出来高は 0。
     毎回全期間を作り直す(どちらかの過去の値が取り直されても合う)。
     """
     numerator, denominator = SYNTHETICS[code][:2]
-    sources = {source: load_saved(csv_path_for(source)) for source in (numerator, denominator)}
+    sources = {source: load_saved(price_path_for(source)) for source in (numerator, denominator)}
     missing = [display_code(source) for source, df in sources.items() if df is None]
     if missing:
         return f"[失敗] 元の株価データがありません({'・'.join(missing)})"
@@ -433,16 +460,16 @@ def build_synthetic(code: str) -> str:
     df = df[PRICE_COLUMNS].round(4)
     df["Volume"] = 0
     df.index.name = "Date"
-    path = csv_path_for(code)
+    path = price_path_for(code)
     previous = load_last_row(path)
-    df.to_csv(path)
+    save(path, df)
     if previous is not None and previous.name == df.index[-1] and same_prices(previous, df.iloc[-1]):
         return "[最新] 更新分はありません"
     return f"[合成] {len(df)} 日分 ({df.index[0]:%Y-%m-%d} - {df.index[-1]:%Y-%m-%d})"
 
 
 def _gather(codes: list[str], gatherer: Gatherer) -> Gatherer:
-    # 合成の指標(日経平均 ドル建て)は Yahoo から取らず、ほかの銘柄を取り終えたあとで保存済みの CSV から作る
+    # 合成の指標(日経平均 ドル建て)は Yahoo から取らず、ほかの銘柄を取り終えたあとで保存済みの株価データから作る
     synthetics = [code for code in codes if is_synthetic(code)]
     codes = [code for code in codes if code not in synthetics]
     _gather_prices(codes, gatherer)
@@ -457,7 +484,7 @@ def _gather(codes: list[str], gatherer: Gatherer) -> Gatherer:
 
 
 def _gather_prices(codes: list[str], gatherer: Gatherer) -> Gatherer:
-    # 日本国債の利回りは yfinance にないので、財務省の CSV から取る(core_rates.py。全年限まとめて 1 回)
+    # 日本国債の利回りは yfinance にないので、財務省の国債金利情報(CSV)から取る(core_rates.py。全年限まとめて 1 回)
     jp_rates = [code for code in codes if market_of(code) is RATE_JP]
     if jp_rates:
         import core_rates  # core_rates は core_gather を読み込むので、ここで読み込む
@@ -466,7 +493,7 @@ def _gather_prices(codes: list[str], gatherer: Gatherer) -> Gatherer:
         gatherer._progress()
         codes = [code for code in codes if code not in jp_rates]
     for attempt in range(2):
-        last_rows = {code: load_last_row(csv_path_for(code)) for code in codes}
+        last_rows = {code: load_last_row(price_path_for(code)) for code in codes}
         new_codes = [code for code, last in last_rows.items() if last is None]
         existing = {code: last for code, last in last_rows.items() if last is not None}
         gatherer.fetch_full(new_codes)
@@ -489,12 +516,12 @@ def _gather_prices(codes: list[str], gatherer: Gatherer) -> Gatherer:
 @dataclass(frozen=True)
 class DataStatus:
     """保存済みの株価データと銘柄一覧の状態。"""
-    files: int                 # 収録銘柄数(stock_database の T*.csv の数)
+    files: int                 # 収録銘柄数(stock_database の T*.tcan の数)
     latest: str | None         # 一番多くの銘柄がそろっている最終日("市場の最終日"とみなす)
     behind: int                # 最終日が latest より古い銘柄数(売買停止・上場廃止・取得失敗など)
     expected: str              # 本来そろっているはずの最終日(expected_last_day)
     listed_name: str | None    # 最新の銘柄一覧(例 "T2610")
-    listed_missing: int        # 銘柄一覧にあるのに CSV がない銘柄数
+    listed_missing: int        # 銘柄一覧にあるのに株価ファイルがない銘柄数
 
     @property
     def up_to_date(self) -> bool:
@@ -529,19 +556,16 @@ def listed_month(name: str) -> tuple[int, int] | None:
 
 
 def data_status(now: datetime | None = None, market: Market = JP) -> DataStatus:
-    """株価データの最終日・銘柄数と、銘柄一覧の状態を、市場ごとに調べる(各 CSV の末尾だけを読む。数秒かかる)。"""
-    paths = sorted(STOCK_DATABASE_DIR.glob(csv_pattern(market))) if STOCK_DATABASE_DIR.is_dir() else []
+    """株価データの最終日・銘柄数と、銘柄一覧の状態を、市場ごとに調べる(各ファイルの FileHeader だけを読む)。"""
+    paths = sorted(STOCK_DATABASE_DIR.glob(price_pattern(market))) if STOCK_DATABASE_DIR.is_dir() else []
     last_days = Counter()
     for path in paths:
-        try:
-            last = load_last_row(path)
-        except (OSError, ValueError, UnicodeDecodeError):
-            last = None
-        last_days[f"{last.name:%Y-%m-%d}" if last is not None else ""] += 1
+        last = load_last_date(path)
+        last_days[f"{last:%Y-%m-%d}" if last is not None else ""] += 1
     dated = {day: n for day, n in last_days.items() if day}
     latest = max(dated, key=lambda day: (dated[day], day)) if dated else None
     behind = sum(n for day, n in last_days.items() if latest is None or day < latest)
-    saved = {code_of_csv(p.stem) for p in paths}
+    saved = {code_of_file(p.stem) for p in paths}
     if not market.listed_letter:  # 金利・コモディティは銘柄一覧がなく、キーが決まっている(core_markets)
         return DataStatus(len(paths), latest, behind, expected_last_day(now, market), None,
                           sum(1 for code in market_codes(market) if code not in saved))

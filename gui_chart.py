@@ -69,7 +69,7 @@ from matplotlib.path import Path as MplPath
 from matplotlib.ticker import FuncFormatter, MaxNLocator
 
 from gui_theme import ACCENT, apply_theme
-from core_gather import csv_path_for, load_saved, resolve_code
+from core_gather import price_path_for, load_saved, resolve_code
 from core_monthly import load_monthly, monthly_bars, resample  # 足のまとめ方はサムネイルと共通(core_monthly)
 from core_markets import display_code, format_change, has_volume, is_commodity, is_crypto, is_fx, is_rate, price_digits
 from core_chartstore import channel_lines, chart_mtime, delete_chart, load_chart, save_chart
@@ -481,7 +481,7 @@ class ChartFrame(ttk.Frame):
         code = resolve_code(code)  # 7203.T・AAPL・^GSPC などの形も受け付ける
         if not code:
             return
-        daily = load_saved(csv_path_for(code))
+        daily = load_saved(price_path_for(code))
         if daily is None:
             messagebox.showerror(
                 "gui_chart",
@@ -491,7 +491,7 @@ class ChartFrame(ttk.Frame):
             return
         self.code = code
         self.daily = daily.dropna()
-        self.monthly = load_monthly(code)  # 月足の CSV がない・読めない銘柄は None(日足だけで表示する)
+        self.monthly = load_monthly(code)  # 月足のファイルがない・読めない銘柄は None(日足だけで表示する)
         self.name_var.set(f"{display_code(code)} {self.names.get(code, '')}".strip())
         if self.persist:
             self._load_chart(code)  # 銘柄の表示と図形(ファイルがなければ既定の表示・図形なし)

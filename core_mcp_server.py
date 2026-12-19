@@ -57,7 +57,7 @@ from core_condition import CONDITION_TYPES
 from core_fundamentals import (
     NOT_SUPPORTED, SOURCES, ev_applicable_code, is_target, load_fundamentals, metrics as fundamental_metrics, supported,
 )
-from core_gather import STOCK_DATABASE_DIR, csv_path_for, data_status, latest_listed_stocks_csv, load_saved
+from core_gather import STOCK_DATABASE_DIR, price_path_for, data_status, latest_listed_stocks_csv, load_saved
 from core_markets import (
     COMMODITIES, COMMODITY, CRYPTO, FX, JP, RATE_JP, RATE_PREFIX, RATE_US, RATES, US, commodity_unit, crypto_name,
     crypto_pair, display_code, fx_name, fx_pair, has_volume, is_commodity, is_crypto, is_fx, is_index, is_rate, market_of,
@@ -173,7 +173,7 @@ def normalize_code(code: str) -> str:
         if not FX_CODE_PATTERN.fullmatch(fx):
             raise ToolFailure(f"FX の通貨ペアの形が正しくありません: {code!r}(例: F_USDJPY、USDJPY、USD/JPY)")
         return fx
-    if FX_CODE_PATTERN.fullmatch(fx) and csv_path_for(fx).exists():
+    if FX_CODE_PATTERN.fullmatch(fx) and price_path_for(fx).exists():
         return fx
     rate = text if text.startswith(RATE_PREFIX) else RATE_PREFIX + text
     if rate in RATES:
@@ -189,14 +189,14 @@ def normalize_code(code: str) -> str:
     if len(jp) == 5 and jp.startswith("T") and CODE_PATTERN.fullmatch(jp[1:]):
         jp = jp[1:]
     is_jp_form = bool(CODE_PATTERN.fullmatch(jp))
-    if is_jp_form and csv_path_for(jp).exists():
+    if is_jp_form and price_path_for(jp).exists():
         return jp
     us = parse_code(f"U_{text}")  # AAPL・BRK.B -> U_AAPL・U_BRK-B
-    if US_CODE_PATTERN.fullmatch(us) and csv_path_for(us).exists():
+    if US_CODE_PATTERN.fullmatch(us) and price_path_for(us).exists():
         return us
     # C_・K_ のない "GC"・"BTCJPY"(株価データがあれば。東証・米国に同じ名前があればそちらが先。"CL" は Colgate)
     for other in (f"C_{text}", f"K_{text}"):
-        if (other in COMMODITIES or CRYPTO_CODE_PATTERN.fullmatch(other)) and csv_path_for(other).exists():
+        if (other in COMMODITIES or CRYPTO_CODE_PATTERN.fullmatch(other)) and price_path_for(other).exists():
             return other
     if is_jp_form:
         return jp  # 株価データがないことは load_daily で伝える
@@ -261,8 +261,8 @@ def stock_name(code: str) -> str | None:
 
 
 def load_daily(code: str):
-    """銘柄の日足を読む。CSV がない・空なら ToolFailure。"""
-    daily = load_saved(csv_path_for(code))
+    """銘柄の日足を読む。ファイルがない・空なら ToolFailure。"""
+    daily = load_saved(price_path_for(code))
     if daily is None or daily.empty:
         name = stock_name(code)
         if name:
@@ -272,7 +272,7 @@ def load_daily(code: str):
 
 
 def price(value: float) -> float:
-    """株価を JSON 用の数値にする(CSV の値のまま。分割調整で小数になることがある)。
+    """株価を JSON 用の数値にする(保存した値のまま。分割調整で小数になることがある)。
 
     FX(EUR/USD 1.081315 など)は小数 6 桁、暗号通貨(DOGE/USD 0.044501 など)は 8 桁まで保存しているので、
     8 桁で丸める(株価は保存が 4 桁、FX は 6 桁までなので値は変わらない)。
@@ -456,7 +456,7 @@ def get_fundamentals(code: str, source: str = "local") -> dict:
                               "PRO Market の銘柄)")
         raise ToolFailure(f"{code}{f'({name})' if name else ''}の決算が ToreCan に保存されていません"
                           "(取得はホーム画面の「データの更新」か python core_fundamentals.py で行います)")
-    daily = load_saved(csv_path_for(code))
+    daily = load_saved(price_path_for(code))
     daily = None if daily is None else daily.dropna(subset=["Close"])
     close, close_date = (None, "") if daily is None or daily.empty else (
         float(daily["Close"].iloc[-1]), f"{daily.index[-1]:%Y-%m-%d}")

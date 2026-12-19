@@ -85,7 +85,7 @@ from gui_chart import DISPLAY_KEYS, ChartFrame
 from core_settings import app_title, current_settings, load_settings, update_settings
 from core_thumbnails import ASPECT, MULTI_TIMEFRAMES, USER_MULTI, USER_SINGLE, current_style
 from core_asset_value import asset_mtime, load_holdings
-from core_gather import csv_path_for, load_saved, resolve_code
+from core_gather import price_path_for, load_saved, resolve_code
 from core_markets import display_code, format_change, format_price, is_fx, is_rate
 from core_stocks import load_listed, stock_index
 from core_watchlist import (
@@ -430,7 +430,7 @@ class WatchlistFrame(ttk.Frame):
                 self._refresh_groups()
                 self._refresh_stocks(select=code)
                 return
-        if csv_path_for(code).exists():
+        if price_path_for(code).exists():
             self.chart.set_code(code)
             self.status_var.set(f"{display_code(code)} はウォッチリストに登録されていません(チャートだけ表示しています)。")
 
@@ -523,9 +523,9 @@ class WatchlistFrame(ttk.Frame):
         """保存済みの株価から、最新の終値と前日比の表示を作る。"""
         if code not in self.quotes:
             try:
-                daily = load_saved(csv_path_for(code))
+                daily = load_saved(price_path_for(code))
                 close = daily["Close"].dropna() if daily is not None else []
-            except (OSError, ValueError, KeyError):  # 壊れた CSV は、データなしとして扱う
+            except (OSError, ValueError, KeyError):  # 壊れたファイルは、データなしとして扱う
                 close = []
             if len(close) == 0:
                 self.quotes[code] = ("データなし", "")
@@ -563,7 +563,7 @@ class WatchlistFrame(ttk.Frame):
         if not selected:
             return
         code = selected[0]
-        if not csv_path_for(code).exists():
+        if not price_path_for(code).exists():
             # チャートを表示できないので、前の銘柄のままにして理由を出す
             self.status_var.set(
                 f"{display_code(code)} {self._stock_name(code)} の株価データがありません。\n"

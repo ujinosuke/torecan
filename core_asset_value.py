@@ -1,8 +1,8 @@
 """保有の評価(評価額・含み損益)と、資産推移のスナップショット(GUI を含まない部分)。
 
 設計は fina_asset_design.md を参照。
-価格は前日終値ベース。日本株は stock_database フォルダの保存済み日足 CSV の終値(Close)だけを使う
-(株価は取得しない。CSV の更新は core_gather.py で行う)。
+価格は前日終値ベース。日本株は stock_database フォルダの保存済み日足の終値(Close)だけを使う
+(株価は取得しない。株価データの更新は core_gather.py で行う)。
 
 評価の方法は資産クラスごとに VALUERS で差し替える。
 新しい資産クラスに対応するときは、価格ソースと評価器を作って VALUERS・PRICE_SOURCES に足す。
@@ -24,7 +24,7 @@ from core_asset import (
     ASSET_CLASS_RULES, ASSET_PATH, AssetClass, AssetStore, Holding, HoldingKey, Instrument, Ledger, Realized,
     Snapshot, Trade, build_ledger,
 )
-from core_gather import csv_path_for, load_saved
+from core_gather import price_path_for, load_saved
 from core_markets import US_PREFIX
 
 
@@ -52,7 +52,7 @@ class PriceSource(Protocol):
 
 
 class LocalJpStockPrices:
-    """日本株の価格(stock_database フォルダの保存済み日足 CSV の終値)。読み込んだ終値は銘柄ごとに覚えておく。"""
+    """日本株の価格(stock_database フォルダの保存済み日足の終値)。読み込んだ終値は銘柄ごとに覚えておく。"""
 
     def __init__(self):
         self.closes: dict[str, pd.Series | None] = {}
@@ -62,9 +62,9 @@ class LocalJpStockPrices:
         code = instrument.code
         if code not in self.closes:
             try:
-                daily = load_saved(csv_path_for(code))
+                daily = load_saved(price_path_for(code))
                 close = daily["Close"].dropna() if daily is not None else None
-            except (OSError, ValueError, KeyError):  # 壊れた CSV は、データなしとして扱う
+            except (OSError, ValueError, KeyError):  # 壊れたファイルは、データなしとして扱う
                 close = None
             self.closes[code] = close if close is not None and len(close) > 0 else None
         return self.closes[code]
@@ -77,7 +77,7 @@ class LocalJpStockPrices:
         return Quote(f"{close.index[-1]:%Y-%m-%d}", float(close.iloc[-1]), prev)
 
     def clear(self) -> None:
-        """覚えている価格を捨てる(CSV を更新したあとに読み直す)。"""
+        """覚えている価格を捨てる(株価データを更新したあとに読み直す)。"""
         self.closes.clear()
 
 

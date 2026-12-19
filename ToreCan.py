@@ -71,7 +71,7 @@ import core_listup_us
 import core_masters
 import core_update
 import core_user_symbols
-from core_markets import COMMODITY, CRYPTO, FX, JP, RATE_MARKETS, US, Market, display_code
+from core_markets import COMMODITY, CRYPTO, FX, JP, RATE_MARKETS, US, Market, display_code, price_pattern
 from core_asset import ASSET_PATH
 from core_asset_value import AssetOverview, asset_overview
 from core_compare import BENCHMARK_CHOICES, CORRELATION_PERIODS
@@ -382,7 +382,7 @@ class DataCard:
             self.check_status()
 
     def check_status(self) -> None:
-        """株価データの状態を別のスレッドで調べる(各 CSV の末尾を読むので、数秒かかることがある)。"""
+        """株価データの状態を別のスレッドで調べる(各ファイルの先頭だけを読む)。"""
         if self.checking:
             return
         self.checking = True
@@ -1062,7 +1062,7 @@ class AssetCard:
                   justify="left").pack(side="top", anchor="w", pady=(PAD, 0))
 
     def refresh(self) -> None:
-        """asset.json を読み直して表示する(別のスレッドで。株価の CSV も読むため)。"""
+        """asset.json を読み直して表示する(別のスレッドで。株価データも読むため)。"""
         if self.loading:
             return
         self.loading = True
@@ -1477,7 +1477,7 @@ class SettingsDialog(tk.Toplevel):
         root = data_root(Settings(data_dir=self.dir_var.get().strip()))
         listed, stocks = root / "listed_stocks", root / "stock_database"
         if listed.is_dir() and stocks.is_dir():
-            count = sum(1 for _ in stocks.glob("T*.csv"))
+            count = sum(1 for _ in stocks.glob(price_pattern(JP)))
             self.check_var.set(f"✓ {root} に listed_stocks と stock_database があります({count:,} 銘柄)")
             return True
         missing = [p.name for p in (listed, stocks) if not p.is_dir()]

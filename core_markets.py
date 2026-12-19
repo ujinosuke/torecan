@@ -1,13 +1,13 @@
-"""市場ごとの決まり(銘柄キー・株価 CSV の名前・Yahoo のティッカー・時間帯・通貨)。
+"""市場ごとの決まり(銘柄キー・株価ファイルの名前・Yahoo のティッカー・時間帯・通貨)。
 
 ToreCan の銘柄キーは、市場をプレフィックスで見分ける。
-    東証    "7203"・"130A"(プレフィックスなし。前からの形)   株価 CSV は stock_database/T7203.csv
-    米国    "U_AAPL"・"U_BRK-B"・"U_GSPC"(U_ + ティッカー)   株価 CSV は stock_database/U_AAPL.csv
-    金利    "R_US10Y"・"R_JP10Y"(R_ + 国 + 年限)             CSV は stock_database/R_US10Y.csv
-    FX      "F_USDJPY"(F_ + 基軸通貨 + 決済通貨)              CSV は stock_database/F_USDJPY.csv
-    商品    "C_GC"(C_ + 先物の語幹)                           CSV は stock_database/C_GC.csv
-    暗号    "K_BTCJPY"(K_ + コイン + 通貨)                    CSV は stock_database/K_BTCJPY.csv
-米国のキーは株価 CSV の名前(stem)と同じ。指数は ^ を除いた形(U_GSPC = ^GSPC)で、
+    東証    "7203"・"130A"(プレフィックスなし。前からの形)   株価は stock_database/T7203.tcan
+    米国    "U_AAPL"・"U_BRK-B"・"U_GSPC"(U_ + ティッカー)   株価は stock_database/U_AAPL.tcan
+    金利    "R_US10Y"・"R_JP10Y"(R_ + 国 + 年限)             株価は stock_database/R_US10Y.tcan
+    FX      "F_USDJPY"(F_ + 基軸通貨 + 決済通貨)              株価は stock_database/F_USDJPY.tcan
+    商品    "C_GC"(C_ + 先物の語幹)                           株価は stock_database/C_GC.tcan
+    暗号    "K_BTCJPY"(K_ + コイン + 通貨)                    株価は stock_database/K_BTCJPY.tcan
+米国のキーは株価ファイルの名前(stem)と同じ。ファイルの形式は core_tcan.py(TCAN 形式)。指数は ^ を除いた形(U_GSPC = ^GSPC)で、
 正式なティッカーとの対応は US_INDICES(と米国の銘柄一覧 U2612.csv の「ティッカー」の列)に持つ。
 金利(国債の利回り)は「金利」のカテゴリ(Market.kind == "rate")。Close に利回り(%)を入れる。
 米国債は yfinance の金利指数(^TNX など)、日本国債は財務省の国債金利情報の CSV から取る(core_rates.py)。
@@ -20,8 +20,8 @@ FX(外国為替。Market.kind == "fx")は yfinance の USDJPY=X の形で取る�
 今後ほかの市場を足すときも、プレフィックスを決めて MARKETS に足す。
 
 使い方(他のプログラムから):
-    csv_name("7203")        # "T7203.csv"
-    csv_name("U_AAPL")      # "U_AAPL.csv"
+    price_file_name("7203")    # "T7203.tcan"
+    price_file_name("U_AAPL")  # "U_AAPL.tcan"
     yahoo_ticker("U_BRK-B") # "BRK-B"
     market_of("U_GSPC").currency  # "USD"
     display_code("U_GSPC")  # "^GSPC"(画面に出すコード)
@@ -37,6 +37,8 @@ FX(外国為替。Market.kind == "fx")は yfinance の USDJPY=X の形で取る�
 import math
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
+
+from core_tcan import EXTENSION
 
 US_PREFIX = "U_"
 US_INDEX_MARKET = "米国指数"  # 米国の銘柄一覧で、指数の行の「市場・商品区分」
@@ -61,7 +63,7 @@ INDEX_SESSIONS = {
 }
 
 # 合成の指標(銘柄キー -> (分子のキー、分母のキー、画面に出すコード、名前))。Yahoo からは取らず、
-# データ更新(core_gather._gather)で 2 つの保存済みの株価 CSV を割って CSV を作る(両方に値がある日だけ)。
+# データ更新(core_gather._gather)で 2 つの保存済みの株価データを割って作る(両方に値がある日だけ)。
 # 米国の銘柄一覧に指数として載せる(検索・ウォッチリスト・チャートは他の指数と同じに扱える)
 SYNTHETICS = {
     "U_N225USD": ("U_N225", "F_USDJPY", "N225USD", "日経平均 ドル建て(NIKKEI JPYUSD)"),
@@ -297,19 +299,19 @@ def price_digits(code: str, value: float | None = None) -> int:
     return 2 if market_of(code) is US else 1
 
 
-def csv_name(code: str) -> str:
-    """株価 CSV のファイル名("7203" -> "T7203.csv"、"U_AAPL" -> "U_AAPL.csv"、"R_US10Y" -> "R_US10Y.csv")。"""
-    return f"T{code}.csv" if market_of(code) is JP else f"{code}.csv"
+def price_file_name(code: str) -> str:
+    """株価ファイルの名前("7203" -> "T7203.tcan"、"U_AAPL" -> "U_AAPL.tcan"、"R_US10Y" -> "R_US10Y.tcan")。"""
+    return f"T{code}{EXTENSION}" if market_of(code) is JP else f"{code}{EXTENSION}"
 
 
-def code_of_csv(stem: str) -> str:
-    """株価 CSV の名前(拡張子なし)から銘柄キー("T7203" -> "7203"、"U_AAPL" -> "U_AAPL")。"""
+def code_of_file(stem: str) -> str:
+    """株価ファイルの名前(拡張子なし)から銘柄キー("T7203" -> "7203"、"U_AAPL" -> "U_AAPL")。"""
     return stem if stem.startswith((US_PREFIX, RATE_PREFIX, FX_PREFIX, COMMODITY_PREFIX, CRYPTO_PREFIX)) else stem[1:]
 
 
-def csv_pattern(market: Market) -> str:
-    """その市場の株価 CSV を探す glob の形。"""
-    return "T*.csv" if market is JP else f"{market.prefix}*.csv"
+def price_pattern(market: Market) -> str:
+    """その市場の株価ファイルを探す glob の形。"""
+    return f"T*{EXTENSION}" if market is JP else f"{market.prefix}*{EXTENSION}"
 
 
 def market_codes(market: Market) -> list[str]:
@@ -330,7 +332,7 @@ def yahoo_ticker(code: str) -> str:
         raise ValueError(f"{code} は yfinance では取得できません(財務省の国債金利情報から取得します)")
     if market is US:
         if code in SYNTHETICS:
-            raise ValueError(f"{code} は合成の指標なので、yfinance では取得できません(保存済みの CSV から作ります)")
+            raise ValueError(f"{code} は合成の指標なので、yfinance では取得できません(保存済みの株価データから作ります)")
         return US_INDICES[code][0] if code in US_INDICES else code[len(US_PREFIX):]
     if market is FX:
         return f"{code[len(FX_PREFIX):]}=X"
@@ -350,7 +352,7 @@ def session_of(code: str) -> tuple[ZoneInfo, int]:
 
 
 def is_synthetic(code: str) -> bool:
-    """合成の指標(SYNTHETICS。Yahoo からは取らず、保存済みの CSV から作る)か。"""
+    """合成の指標(SYNTHETICS。Yahoo からは取らず、保存済みの株価データから作る)か。"""
     return code in SYNTHETICS
 
 
@@ -414,7 +416,7 @@ def parse_code(text: str) -> str:
     FX は "F_USDJPY"・"USD/JPY"・"USDJPY=X" -> "F_USDJPY"。
     コモディティは "C_GC"・"GC=F" -> "C_GC"。暗号通貨は "K_BTCJPY"・"BTC/JPY"・"BTC-JPY" -> "K_BTCJPY"
     (/・- の前がコインなら暗号通貨。FX の / の判定より先に見る)。
-    R_・F_・C_・K_ を付けない "US10Y"・"USDJPY"・"GC"・"BTCJPY" は、core_gather.resolve_code が CSV のあるものを選ぶ。
+    R_・F_・C_・K_ を付けない "US10Y"・"USDJPY"・"GC"・"BTCJPY" は、core_gather.resolve_code が株価データのあるものを選ぶ。
     """
     text = text.strip().upper()
     if text.startswith((RATE_PREFIX, FX_PREFIX, COMMODITY_PREFIX, CRYPTO_PREFIX)):
