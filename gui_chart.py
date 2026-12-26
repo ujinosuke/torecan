@@ -21,17 +21,23 @@ stock_database フォルダの日足データ(core_gather.py で取得)を読み
     ボリンジャー    「ボリンジャー」のチェックで、ボリンジャーバンド(20 本・±2σ)を重ねる
     下段の表示      「出来高」「オシレーター」「コンディション」のチェックで表示・非表示。
                     オシレーターとコンディションは、右の欄で種類を選ぶ
-    スクロール      チャートの何もない所を左右にドラッグ、または下のスクロールバー
+    スクロール      チャートの何もない所を左右にドラッグ、または下のスクロールバー。
+                    右へは、最新の足が左端に来るまで動かせる(その右は未来の余白。図形を描ける)
+    最新へ          「最新へ」ボタンで、銘柄を開いたときの位置に戻る(未来に図形があれば、その右端まで見せる)
     拡大・縮小      マウスホイール
+    縦の拡大・縮小  右の価格の目盛りを上下にドラッグ(下へで広い範囲、上へで狭い範囲)。ダブルクリックで自動に戻す
     図形の追加      図形のボタンを選んでチャートをクリック
                     水平線・垂直線      1 回クリック
                     トレンドライン・矩形 始点と終点の 2 回クリック
                     平行チャンネル      基準線の始点・終点、平行線の位置の 3 回クリック
                     パス                点を順にクリックし、ダブルクリック・Enter・右クリックで確定
                                         (終点に矢印が付く)
+                    フィボナッチ        始点(100%)と終点(0%)の 2 回クリック
+                    ロング・ショート    エントリーの位置を 1 回クリック。目標・損切り・右端は、出た箱の点を動かして直す
+                    メモ                置く所を 1 回クリックして文字を入力(複数行も可)。ダブルクリックで書き直す
     作図の取り消し  Esc(パス以外は右クリックでも可)
     図形の選択      カーソルモードで図形をクリック(点の印が付く)
-    図形の移動      カーソルモードで図形をドラッグ
+    図形の移動      カーソルモードで図形をドラッグ。選択中の図形の点の印をドラッグすると、その点だけが動く
     図形の色        色のボタンを押すと、選択中の図形とこれから描く図形の色が変わる
     図形の削除      図形を右クリックして「図形を削除」、または選択して Delete。「全消去」ですべて削除
     右クリック      チャートのメニュー(グループに追加・コードをコピー。図形の上なら図形を削除。gui_menu.py)
@@ -43,6 +49,8 @@ stock_database フォルダの日足データ(core_gather.py で取得)を読み
     既定          ファイルのない銘柄は、ToreCan の設定のチャートの既定で開く。
                   「この表示を既定にする」ボタンで、今の表示を既定にできる
     図形を描く色は、全銘柄で 1 つ(ToreCan の settings.json に保存)
+    未来の点は、日付ではなく「基準の足から何本先か」で持つ(core_timeaxis.py)。祝日が過ぎても位置がずれない。
+    実際の足が追いついた点は、保存するときに足の日付だけの点に直す
 他のプログラムが変えた表示(スクリーニングの show_condition など)は保存しない。
 テクニカル訓練は先の足を隠すので、ChartFrame(persist=False) で読み込みも保存もしない。
 
@@ -62,22 +70,27 @@ import matplotlib
 import pandas as pd
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.collections import LineCollection, PolyCollection
-from matplotlib.colors import is_color_like, to_rgba
+from matplotlib.colors import to_rgba
 from matplotlib.figure import Figure
 from matplotlib.patches import FancyArrowPatch, Polygon, Rectangle
 from matplotlib.path import Path as MplPath
 from matplotlib.ticker import FuncFormatter, MaxNLocator
+from matplotlib.transforms import blended_transform_factory
 
-from gui_theme import ACCENT, apply_theme
+from gui_theme import ACCENT, TEXT, apply_theme
 from core_gather import price_path_for, load_saved, resolve_code
 from core_monthly import load_monthly, monthly_bars, resample  # 足のまとめ方はサムネイルと共通(core_monthly)
 from core_markets import display_code, format_change, has_volume, is_commodity, is_crypto, is_fx, is_rate, price_digits
-from core_chartstore import channel_lines, chart_mtime, delete_chart, load_chart, save_chart
-from core_settings import app_title, load_settings, market_colors, update_settings
+from core_chartstore import (
+    MIN_PATH_POINTS, POSITION_KINDS, channel_lines, chart_mtime, delete_chart, fib_lines, is_hex_color, load_chart,
+    parse_drawings, risk_reward, save_chart, serialize_drawings,
+)
+from core_settings import app_title, load_settings, market_colors, profit_colors, update_settings
 from core_stocks import load_listed, load_stock_names, stock_index
+from core_timeaxis import KEEP_BARS, TIMEFRAME_RULES, Point, TimeAxis
 from gui_help import attach as attach_help
 from gui_menu import SHOWING, MenuAction, popup_stock_menu
-from gui_widgets import StockSearchBox
+from gui_widgets import StockSearchBox, ask_text
 from core_indicators import BollingerBands, Indicator, SMAEssential4, VolumeMA
 from core_oscillators import OSCILLATORS
 from core_condition import CONDITIONS
@@ -93,9 +106,9 @@ DRAW_COLORS = ["#2962ff", "#f23645", "#089981", "#ff9800", "#9c27b0", "#131722"]
 
 # 表示名 -> (pandas の期間、日付の書式)
 TIMEFRAMES = {
-    "日足": (None, "%Y/%m/%d"),
-    "週足": ("W", "%Y/%m/%d"),
-    "月足": ("M", "%Y/%m"),
+    "日足": (TIMEFRAME_RULES["日足"], "%Y/%m/%d"),
+    "週足": (TIMEFRAME_RULES["週足"], "%Y/%m/%d"),
+    "月足": (TIMEFRAME_RULES["月足"], "%Y/%m"),
 }
 # 表示名 -> 図形の種類
 TOOLS = {
@@ -106,17 +119,29 @@ TOOLS = {
     "矩形": "rect",
     "平行チャンネル": "channel",
     "パス": "path",
+    "フィボナッチ": "fib",
+    "ロング": "long",
+    "ショート": "short",
+    "メモ": "text",
 }
 # 図形を決めるのに必要なクリック数(パスは確定操作まで何点でも)
-POINTS_NEEDED = {"hline": 1, "vline": 1, "trend": 2, "rect": 2, "channel": 3, "path": None}
-MIN_PATH_POINTS = 2
+CLICKS_NEEDED = {"hline": 1, "vline": 1, "trend": 2, "rect": 2, "channel": 3, "path": None,
+                 "fib": 2, "long": 1, "short": 1, "text": 1}
 
 INITIAL_BARS = 120   # 最初に表示する足の本数
 MIN_BARS = 10        # 拡大したときの最小本数
 LEFT_MARGIN = 1      # 左端の余白(足の本数)
-RIGHT_MARGIN = 4     # 右端の余白(足の本数)
+RIGHT_MARGIN = 4     # 銘柄を開いたときの右端の余白(足の本数)
 BODY_HALF_WIDTH = 0.35
 PICK_PIXELS = 6      # 図形をクリックで選ぶときの許容距離
+HANDLE_PIXELS = 9    # 選択中の図形の点の印をつかむときの許容距離
+PRICE_DRAG_PIXELS = 200  # 価格の目盛りをこの距離だけドラッグすると、縦の範囲が約 2.7 倍(1/2.7)になる
+PRICE_SCALE_LIMITS = (0.2, 20.0)  # 縦の範囲の倍率の下限と上限
+POSITION_BARS = 20       # ロング・ショートを置いたときの箱の幅(足の本数)
+POSITION_RISK = 0.1      # ロング・ショートを置いたときの損切りまでの幅(見えている価格の幅に対する割合)
+POSITION_REWARD = 2.0    # ロング・ショートを置いたときの目標までの幅(損切りまでの幅の何倍か)
+POSITION_LINE_COLOR = "#787b86"  # エントリーの線
+TEXT_SIZE = 10           # 文字のメモの大きさ
 LINE_WIDTH = 1.4
 INDICATOR_ZORDER = 1.5  # ローソク足(1)より上、図形(2)より下
 FILL_ZORDER = 0.8       # インジケーターの塗り(ボリンジャーバンドの間など)。ローソク足より下
@@ -150,28 +175,6 @@ def segment_distance(p, a, b) -> float:
     return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
 
 
-def _is_hex_color(value) -> bool:
-    """"#2962ff" の形の色か(tkinter と matplotlib の両方で使える形)。"""
-    return isinstance(value, str) and len(value) == 7 and value[0] == "#" and is_color_like(value)
-
-
-def _parse_drawing(saved) -> dict | None:
-    """保存されていた図形 1 つを、ChartFrame が持つ形に直す。壊れていれば None。"""
-    try:
-        kind, color = saved["type"], saved["color"]
-        points = [(pd.Timestamp(date), float(price)) for date, price in saved["points"]]
-    except (KeyError, TypeError, ValueError):
-        return None
-    if kind not in POINTS_NEEDED or not _is_hex_color(color):
-        return None
-    if any(pd.isna(date) or not math.isfinite(price) for date, price in points):
-        return None
-    needed = POINTS_NEEDED[kind]
-    if len(points) != needed if needed else len(points) < MIN_PATH_POINTS:
-        return None
-    return {"type": kind, "points": points, "color": color}
-
-
 # ---- 表示の設定(銘柄ごとに保存する。ファイルのない銘柄は既定) ----
 
 DISPLAY_KEYS = {  # 表示の設定の項目 -> 値の型
@@ -199,15 +202,6 @@ def valid_display(saved, base: dict) -> dict:
 def chart_defaults() -> dict:
     """チャートの既定の表示(ToreCan の設定 settings.json の chart_defaults。なければ BUILTIN_DISPLAY)。"""
     return valid_display(load_settings().chart_defaults, BUILTIN_DISPLAY)
-
-
-def serialize_drawings(drawings: list[dict]) -> list[dict]:
-    """図形を JSON に保存できる形にする。"""
-    return [
-        {"type": d["type"], "color": d["color"],
-         "points": [[f"{date:%Y-%m-%d}", float(price)] for date, price in d["points"]]}
-        for d in drawings
-    ]
 
 
 @dataclass(frozen=True)
@@ -241,11 +235,12 @@ class ChartFrame(ttk.Frame):
         # 保存した月足(core_monthly。20 年分)。月足の表示で、日足が始まる月より前の足を足すのに使う。なければ None
         self.monthly = None
         self.bars = None    # 表示中の足(日足・週足・月足のいずれか)
-        # 図形は {"type": 種類, "points": [(日付, 価格), ...], "color": 色} の形で、銘柄ごとに保持する
+        self.axis: TimeAxis | None = None  # 表示中の足の横軸(足の番号と日付・図形の点の変換)
+        # 図形は {"type": 種類, "points": [Point, ...], "color": 色} の形で、銘柄ごとに保持する(メモは "text" も)
         self.drawings_by_code = {}
         self.drawings = []
         saved_color = load_settings().draw_color  # 図形を描く色は全銘柄で 1 つ
-        self.color = saved_color if _is_hex_color(saved_color) else DRAW_COLORS[0]
+        self.color = saved_color if is_hex_color(saved_color) else DRAW_COLORS[0]
         self.persist = persist
         self.saved_display = chart_defaults()  # 銘柄のファイルに書く表示(利用者が選んだもの)
         self.loaded_mtime: float | None = None  # 読み込んだときの、銘柄のファイルの更新時刻
@@ -254,6 +249,10 @@ class ChartFrame(ttk.Frame):
         self.selected = None  # 選択中の図形
         self.drag = None      # 図形の移動中の情報
         self.pan_start = None
+        self.price_scale = 1.0        # 縦の範囲の倍率(1 なら見えている足にぴったり合わせる)
+        self.price_drag = None        # 価格の目盛りをドラッグ中の (押した位置, そのときの倍率)
+        self.text_artists = {}        # 文字のメモの id -> 描いた文字(当たり判定に使う)
+        self.fib_labels = []          # フィボナッチの (文字, 線の左端の足の番号)
         self.indicator_values = None   # 表示中の足で計算したインジケーターの値(全インジケーターの列)
         self.volume_values = None      # 表示中の足の出来高の移動平均と急増率(出来高の段を出しているとき)
         self.oscillator_values = None  # 表示中のオシレーターの値
@@ -344,7 +343,7 @@ class ChartFrame(ttk.Frame):
         self.condition_box.bind("<<ComboboxSelected>>", lambda e: self._on_display_changed("condition"))
         attach_help(self.condition_box, lambda: getattr(CONDITIONS.get(self.condition_var.get()), "term", None))
 
-        # 2 段目: 図形
+        # 2 段目: 図形の種類
         bar = ttk.Frame(self)
         bar.pack(side="top", fill="x", padx=4, pady=(4, 0))
 
@@ -354,8 +353,10 @@ class ChartFrame(ttk.Frame):
                 bar, text=label, value=tool, variable=self.tool_var,
                 style="Toolbutton", command=self._on_tool_change,
             ).pack(side="left")
-        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
 
+        # 3 段目: 図形の色・全消去・十字線・表示の位置
+        bar = ttk.Frame(self)
+        bar.pack(side="top", fill="x", padx=4, pady=(4, 0))
         ttk.Label(bar, text="色").pack(side="left", padx=(0, 4))
         self.color_indicator = tk.Label(bar, width=3, bg=self.color, relief="sunken", bd=2)
         self.color_indicator.pack(side="left", padx=(0, 6))
@@ -370,6 +371,8 @@ class ChartFrame(ttk.Frame):
         self.crosshair_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(bar, text="十字線", variable=self.crosshair_var,
                         command=lambda: self._on_display_changed("crosshair")).pack(side="left")
+        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
+        ttk.Button(bar, text="最新へ", width=7, command=self.show_latest).pack(side="left")
         ttk.Button(bar, text="この表示を既定にする", command=self.save_as_default).pack(side="right")
 
         # マウス位置の足の日付と OHLCV を表示する
@@ -400,6 +403,7 @@ class ChartFrame(ttk.Frame):
         # 図を作り直すと線などはすべて消えるので、記録も空にする
         self.candle_artists, self.indicator_artists, self.drawing_artists = [], [], []
         self.oscillator_artists, self.condition_artists, self.trade_artists = [], [], []
+        self.text_artists, self.fib_labels = {}, []
         panes = ["price"]
         # 金利は利回りの折れ線だけを出す(出来高がなく、テクニカル指標も今は使わない。下段は出さない)
         if not self.rate_mode:
@@ -466,7 +470,7 @@ class ChartFrame(ttk.Frame):
         """段の構成を変えて描き直す。表示中の範囲はそのまま保つ。"""
         xlim = self.ax.get_xlim() if self.bars is not None else None
         self.pending = self.preview = self.drag = None
-        self.pan_start = None
+        self.pan_start = self.price_drag = None
         self._build_axes()
         if self.bars is not None:
             self._draw_all()
@@ -498,48 +502,65 @@ class ChartFrame(ttk.Frame):
         self.drawings = self.drawings_by_code.setdefault(code, [])
         self.selected = None
         self.trade_marks, self.selected_trade = [], None  # 売買ポイントは銘柄ごとに渡し直してもらう
-        self.pending = self.preview = self.drag = self.pan_start = None
+        self.pending = self.preview = self.drag = self.pan_start = self.price_drag = None
         self._build_axes()  # 表示の設定(下段)が銘柄ごとに違うので、段を作り直す
         self._show_bars()
 
     def set_data(self, code: str, daily: pd.DataFrame) -> None:
         """渡した日足(途中までのデータなど)で表示する。他のプログラム(fina_techtrainer.py など)から使う。
 
-        同じ銘柄で続けて呼ぶと、表示中の本数(拡大・縮小の具合)を保ったまま、右端の足が見える位置に合わせる。
+        同じ銘柄で続けて呼ぶと、表示中の本数(拡大・縮小の具合)と、見ている未来の余白の広さを保ったまま、
+        右端の足が見える位置に合わせる。
         set_code と違い、売買ポイントは消さない。
         """
-        width = None
+        width, margin = None, RIGHT_MARGIN
         if self.bars is not None and self.code == code:
             lo, hi = self.ax.get_xlim()
             width = hi - lo
+            if len(daily) >= len(self.daily):  # 前の日付からやり直したときは、余白を元に戻す
+                margin = max(hi - len(self.bars), RIGHT_MARGIN)
+        else:
+            self.price_scale = 1.0
         self.code = code
         self.daily = daily
         self.monthly = None  # 渡された日足だけで表示する(途中までのデータを見せるプログラムのため)
         self.name_var.set(f"{display_code(code)} {self.names.get(code, '')}".strip())
         self.drawings = self.drawings_by_code.setdefault(code, [])
         self.pending = self.preview = self.drag = None
-        self.bars = self._make_bars()
+        self._make_bars()
         self._draw_all()
-        right = len(self.bars) + RIGHT_MARGIN
+        right = len(self.bars) + margin
         self._set_view(right - (width or INITIAL_BARS), right)
 
-    def _make_bars(self) -> pd.DataFrame:
-        """選択中の足を日足から作る。月足は、保存した 20 年分の月足で、日足より前の期間を補う(core_monthly)。"""
+    def _make_bars(self) -> None:
+        """選択中の足(self.bars)と、その横軸(self.axis)を日足から作る。月足は、保存した 20 年分の月足で、日足より前の期間を補う(core_monthly)。"""
         rule = TIMEFRAMES[self.timeframe_var.get()][0]
         bars = resample(self.daily, rule)
         if rule == "M" and self.monthly is not None:
             bars = monthly_bars(self.code, bars, self.monthly)
-        return bars
+        self.bars = bars
+        self.axis = TimeAxis(self.daily.index, bars.index, self.timeframe_var.get(), is_crypto(self.code))
 
     def _show_bars(self):
         """選択中の足(日足・週足・月足)で描き直し、直近の足が見える位置に合わせる。"""
         if self.daily is None:
             return
         self.pending = self.preview = self.drag = None
-        self.bars = self._make_bars()
+        self._make_bars()
         self._draw_all()
-        right = len(self.bars) + RIGHT_MARGIN
-        self._set_view(right - INITIAL_BARS, right)
+        self.show_latest()
+
+    def show_latest(self) -> None:
+        """銘柄を開いたときの位置に合わせる。
+
+        右端は最新の足から RIGHT_MARGIN 本先。未来に図形があれば、いちばん右の図形の右端まで見せる。
+        図形が遠くても直近の KEEP_BARS 本は見えるよう、足りなければ表示する本数を増やす。
+        """
+        if self.bars is None:
+            return
+        self.price_scale = 1.0
+        points = [p for d in self.drawings if d["type"] != "hline" for p in d["points"]]
+        self._set_view(*self.axis.opening_view(points, INITIAL_BARS, len(self.bars) + RIGHT_MARGIN))
 
     def _draw_all(self):
         self._draw_candles()
@@ -751,8 +772,8 @@ class ChartFrame(ttk.Frame):
             return
         x0, x1 = self._x_of(start), self._x_of(end)
         width = max(x1 - x0 + TRADE_VIEW_MARGIN * 2, INITIAL_BARS)
-        center = (x0 + x1) / 2
-        self._set_view(center - width / 2, center + width / 2)
+        right = min((x0 + x1 + width) / 2, len(self.bars) + RIGHT_MARGIN)  # 未来の余白は広げない
+        self._set_view(right - width, right)
 
     def _draw_trades(self):
         """売買ポイントを描く。買いは ▲、売りは ▼(終値の位置)、買いと売りを点線で結ぶ(勝ちは緑、負けは赤)。"""
@@ -796,15 +817,24 @@ class ChartFrame(ttk.Frame):
 
     # ---- 表示範囲(スクロールと拡大・縮小) ----
 
+    def _view_limits(self, width: float) -> tuple[float, float]:
+        """表示する本数が width のときに、スクロールできる範囲(左端, 右端)。最新の足が左端に来るまで動かせる。"""
+        return -LEFT_MARGIN, len(self.bars) - 1 - LEFT_MARGIN + width
+
     def _set_view(self, lo: float, hi: float) -> None:
-        """横軸の表示範囲を決め、見えている足に合わせて縦軸を調整する。"""
-        xmin, xmax = -LEFT_MARGIN, len(self.bars) + RIGHT_MARGIN
-        width = min(max(hi - lo, MIN_BARS), xmax - xmin)
+        """横軸の表示範囲を決め、見えている足と未来の図形に合わせて縦軸を調整する。"""
+        count = len(self.bars)
+        width = min(max(hi - lo, MIN_BARS), count + LEFT_MARGIN + RIGHT_MARGIN)
+        xmin, xmax = self._view_limits(width)
         lo = min(max(lo, xmin), xmax - width)
         hi = lo + width
         self.ax.set_xlim(lo, hi)
 
-        rows = slice(max(math.ceil(lo), 0), max(math.floor(hi) + 1, 0))
+        first = max(math.ceil(lo), 0)
+        if hi > count + RIGHT_MARGIN:
+            # 未来の余白を見ているときは足が少ない。1、2 本に合わせて縦に拡大しすぎないよう、直近の足で決める
+            first = min(first, max(count - min(KEEP_BARS, int(width)), 0))
+        rows = slice(first, max(math.floor(hi) + 1, 0))
         visible = self.bars.iloc[rows]
         if not visible.empty:
             low, high = visible["Low"].min(), visible["High"].max()
@@ -814,8 +844,13 @@ class ChartFrame(ttk.Frame):
                 lines = lines[~pd.isna(lines)]
                 if lines.size:
                     low, high = min(low, lines.min()), max(high, lines.max())
+            # 未来に見えている図形の点も収める(水平線・垂直線は除く)
+            prices = [p.price for d in self.drawings if d["type"] not in ("hline", "vline") for p in d["points"]
+                      if p.ahead and self.axis.last < self.axis.position(p) and lo <= self.axis.position(p) <= hi]
+            low, high = min([low, *prices]), max([high, *prices])
             pad = (high - low) * 0.05 or high * 0.01 or 1
-            self.ax.set_ylim(low - pad, high + pad)
+            middle, half = (low + high) / 2, ((high - low) / 2 + pad) * self.price_scale
+            self.ax.set_ylim(middle - half, middle + half)
             if self.ax_vol:
                 self.ax_vol.set_ylim(0, max(visible["Volume"].max(), 1) * 1.1)
             if self.ax_osc and self.oscillator_values is not None:
@@ -828,6 +863,7 @@ class ChartFrame(ttk.Frame):
                         pad = (values.max() - values.min()) * 0.05 or 1
                         self.ax_osc.set_ylim(values.min() - pad, values.max() + pad)
 
+        self._place_fib_labels()
         self.scrollbar.set((lo - xmin) / (xmax - xmin), (hi - xmin) / (xmax - xmin))
         self.canvas.draw_idle()
 
@@ -837,7 +873,8 @@ class ChartFrame(ttk.Frame):
         lo, hi = self.ax.get_xlim()
         width = hi - lo
         if action == "moveto":
-            lo = float(value) * (len(self.bars) + LEFT_MARGIN + RIGHT_MARGIN) - LEFT_MARGIN
+            xmin, xmax = self._view_limits(width)
+            lo = float(value) * (xmax - xmin) + xmin
         else:
             lo += int(value) * width * (0.9 if unit == "pages" else 0.1)
         self._set_view(lo, lo + width)
@@ -853,9 +890,9 @@ class ChartFrame(ttk.Frame):
 
     def _format_date(self, x, _pos):
         i = round(x)
-        if self.bars is None or not 0 <= i < len(self.bars):
+        if self.bars is None or i < 0:
             return ""
-        return self.bars.index[i].strftime(TIMEFRAMES[self.timeframe_var.get()][1])
+        return self.axis.date_at(i).strftime(TIMEFRAMES[self.timeframe_var.get()][1])
 
     # ---- マウスとキーの操作 ----
 
@@ -866,10 +903,26 @@ class ChartFrame(ttk.Frame):
         if event.button == 3:
             self._on_right_click(event)
         elif event.button == 1:
-            if self.tool_var.get() == "cursor":
+            if self._on_price_scale(event):
+                if event.dblclick:
+                    self._set_price_scale(1.0)
+                else:
+                    self.price_drag = (event.y, self.price_scale)
+            elif self.tool_var.get() == "cursor":
                 self._on_cursor_press(event)
             elif event.inaxes is self.ax:
                 self._on_draw_click(event)
+
+    def _on_price_scale(self, event) -> bool:
+        """マウスが、価格チャートの右の目盛りの上にあるか。"""
+        box = self.ax.bbox
+        return event.x > box.x1 and box.y0 <= event.y <= box.y1
+
+    def _set_price_scale(self, scale: float) -> None:
+        """縦の範囲の倍率を変えて描き直す。"""
+        low, high = PRICE_SCALE_LIMITS
+        self.price_scale = min(max(scale, low), high)
+        self._set_view(*self.ax.get_xlim())
 
     def _on_right_click(self, event):
         if self.pending:
@@ -888,14 +941,19 @@ class ChartFrame(ttk.Frame):
                          chart_note=SHOWING, actions=actions, on_message=self.info_var.set)
 
     def _on_cursor_press(self, event):
-        """カーソルモード: 図形の上なら選択して移動を始め、何もない所ならスクロールを始める。"""
-        drawing = self._drawing_at(event.x, event.y) if event.inaxes is self.ax else None
+        """カーソルモード: 選択中の図形の点の印ならその点、図形の上なら図形の移動を始める。何もない所ならスクロールを始める。"""
+        inside = event.inaxes is self.ax
+        handle = self._handle_at(event.x, event.y) if inside else None
+        drawing = self.selected if handle is not None else self._drawing_at(event.x, event.y) if inside else None
         self.selected = drawing
-        if drawing:
+        if drawing and drawing["type"] == "text" and event.dblclick:
+            self.after_idle(lambda: self._edit_text(drawing))
+        elif drawing:
             self.drag = {
                 "drawing": drawing,
+                "handle": handle,
                 "start": self._data_at(event),
-                "points": [(self._x_of(d), p) for d, p in drawing["points"]],
+                "points": list(drawing["points"]),
             }
         else:
             self.pan_start = (event.x, self.ax.get_xlim())
@@ -911,14 +969,20 @@ class ChartFrame(ttk.Frame):
             return
         self.pending["points"].append(self._snap(event))
         self.preview = None
-        if len(self.pending["points"]) == POINTS_NEEDED[tool]:
+        if tool == "text":  # 文字を入力してから置く(マウスの処理が終わってから入力の画面を出す)
+            drawing, self.pending = self.pending, None
+            self.tool_var.set("cursor")
+            self.after_idle(lambda: self._edit_text(drawing))
+        elif len(self.pending["points"]) == CLICKS_NEEDED[tool]:
+            if tool in POSITION_KINDS:
+                self.pending["points"] = self._position_points(tool, self.pending["points"][0])
             self._finish_pending()
         else:
             self._render_drawings()
 
     def _on_release(self, _event):
         moved = bool(self.drag and self.drag.get("moved"))
-        self.pan_start = None
+        self.pan_start = self.price_drag = None
         self.drag = None
         if moved:  # 図形を動かし終わったら保存する
             self._save_chart()
@@ -926,7 +990,13 @@ class ChartFrame(ttk.Frame):
     def _on_motion(self, event):
         if self.bars is None:
             return
-        if self.drag:
+        # 価格の目盛りの上では、上下に動かせることをカーソルの形で示す
+        on_scale = bool(self.price_drag) or self._on_price_scale(event)
+        self.canvas.get_tk_widget().configure(cursor="sb_v_double_arrow" if on_scale else "")
+        if self.price_drag:
+            press_y, scale = self.price_drag
+            self._set_price_scale(scale * math.exp((press_y - event.y) / PRICE_DRAG_PIXELS))
+        elif self.drag:
             self._move_drawing(event)
         elif self.pan_start:
             press_x, (lo, hi) = self.pan_start
@@ -945,7 +1015,7 @@ class ChartFrame(ttk.Frame):
             self._hide_crosshair()
             return
         # 縦線は一番近い足の中心に合わせる
-        x = min(max(round(event.xdata), 0), len(self.bars) - 1)
+        x = max(round(event.xdata), 0)
         for line in self.crosshair_v:
             line.set_xdata([x, x])
             line.set_visible(True)
@@ -973,7 +1043,10 @@ class ChartFrame(ttk.Frame):
         if event.xdata is None:
             return
         i = round(event.xdata)
-        if not 0 <= i < len(self.bars):
+        if i < 0:
+            return
+        if i > self.axis.last:
+            self._show_future_info(event, i)
             return
         bar = self.bars.iloc[i]
         if self.rate_mode:  # 金利は利回り(%)と、前の足からの変化幅(bp)
@@ -1022,21 +1095,38 @@ class ChartFrame(ttk.Frame):
             text += f"      カーソル {event.ydata:.3f}%" if self.rate_mode else f"      カーソル {event.ydata:,.{digits}f}"
         self.info_var.set(text)
 
+    def _show_future_info(self, event, i: int) -> None:
+        """未来の余白の上では、何本先か・目安の日付・カーソルの価格と最新の終値からの変化を出す。"""
+        text = f"{i - self.axis.last} 本先({self.axis.date_at(i):%Y-%m-%d} ごろ)"
+        if event.inaxes is self.ax:
+            change = format_change(self.code, event.ydata, self.bars["Close"].iloc[-1])
+            text += f"      カーソル {self._price_text(event.ydata)}   最新の終値から {change}"
+        self.info_var.set(text)
+
+    def _price_text(self, price: float) -> str:
+        """価格の表示(金利は %、FX などはその値の桁、株は小数 1 桁)。"""
+        if self.rate_mode:
+            return f"{price:.3f}%"
+        return f"{price:,.{price_digits(self.code, price) if self._own_digits else 1}f}"
+
     # ---- 座標の変換 ----
 
     def _data_at(self, event) -> tuple[float, float]:
         """マウス位置をチャートの座標(足の番号、価格)に直す。チャートの外でも使える。"""
         return tuple(self.ax.transData.inverted().transform((event.x, event.y)))
 
-    def _snap(self, event) -> tuple[pd.Timestamp, float]:
-        """マウス位置を(一番近い足の日付、価格)に直す。"""
+    def _snap(self, event) -> Point:
+        """マウス位置を、一番近い足に合わせた図形の点に直す(未来の余白なら、何本先かの点)。"""
         x, y = self._data_at(event)
-        i = min(max(round(x), 0), len(self.bars) - 1)
-        return self.bars.index[i], y
+        return self.axis.point_at(round(x), y)
 
     def _x_of(self, date: pd.Timestamp) -> int:
         """日付を、表示中の足の番号に直す(週足・月足では、その日を含む足)。"""
-        return max(int(self.bars.index.searchsorted(date, side="right")) - 1, 0)
+        return self.axis.index_of(date)
+
+    def _xy_of(self, points: list[Point]) -> list[tuple[int, float]]:
+        """図形の点を、チャートの座標(足の番号、価格)に直す。"""
+        return [(self.axis.position(p), p.price) for p in points]
 
     # ---- 図形の描画 ----
 
@@ -1044,19 +1134,24 @@ class ChartFrame(ttk.Frame):
         for artist in self.drawing_artists:
             artist.remove()
         self.drawing_artists = []
+        self.text_artists, self.fib_labels = {}, []
         for drawing in self.drawings:
-            self._render(drawing["type"], drawing["points"], drawing["color"])
+            if drawing["type"] == "text":
+                self._render_text(drawing)
+            else:
+                self._render(drawing["type"], drawing["points"], drawing["color"])
         if self.pending:
             points = self.pending["points"] + ([self.preview] if self.preview else [])
             self._render(self.pending["type"], points, self.pending["color"])
         if self.selected is not None:
             self._render_handles(self.selected)
+        self._place_fib_labels()
         self.canvas.draw_idle()
 
     def _render(self, kind: str, points: list, color: str) -> None:
         if not points:
             return
-        xy = [(self._x_of(date), price) for date, price in points]
+        xy = self._xy_of(points)
         ax, add = self.ax, self.drawing_artists.append
         line = {"color": color, "linewidth": LINE_WIDTH}
         if kind == "hline":
@@ -1081,6 +1176,10 @@ class ChartFrame(ttk.Frame):
             # 中央線
             mid = [((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in zip(base, parallel)]
             add(ax.plot([mid[0][0], mid[1][0]], [mid[0][1], mid[1][1]], color=color, linewidth=0.8, linestyle="--")[0])
+        elif kind == "fib":
+            self._render_fib(xy, color)
+        elif kind in POSITION_KINDS:
+            self._render_position(kind, xy)
         elif kind == "path":
             if len(xy) > 2:
                 add(ax.plot([x for x, _ in xy[:-1]], [y for _, y in xy[:-1]], **line)[0])
@@ -1092,9 +1191,64 @@ class ChartFrame(ttk.Frame):
             # トレンドライン(作図中の平行チャンネルも、基準線だけを描く)
             add(ax.plot([xy[0][0], xy[1][0]], [xy[0][1], xy[1][1]], **line)[0])
 
+    def _render_fib(self, xy: list, color: str) -> None:
+        """フィボナッチ: 割合ごとの水平線を、左の点からチャートの右端まで引く。割合と価格は右端に出す。"""
+        ax, add = self.ax, self.drawing_artists.append
+        add(ax.plot([x for x, _ in xy], [y for _, y in xy], color=color, linewidth=0.8, linestyle="--")[0])
+        left = min(x for x, _ in xy)
+        right = max(self._view_limits(len(self.bars) + LEFT_MARGIN + RIGHT_MARGIN)[1], left + 1)
+        label_place = blended_transform_factory(ax.transAxes, ax.transData)
+        for level, price in fib_lines(xy):
+            add(ax.plot([left, right], [price, price], color=color, linewidth=1)[0])
+            label = ax.text(0.995, price, f"{level * 100:g}%  {self._price_text(price)}", transform=label_place,
+                            color=color, fontsize=8, ha="right", va="bottom", clip_on=True)
+            self.fib_labels.append((label, left))
+            add(label)
+
+    def _place_fib_labels(self) -> None:
+        """フィボナッチの線が見えていない(線が始まる前だけを見ている)ときは、右端の文字も隠す。"""
+        right = self.ax.get_xlim()[1]
+        for label, left in self.fib_labels:
+            label.set_visible(left < right)
+
+    def _render_position(self, kind: str, xy: list) -> None:
+        """ロング・ショートポジション: 利益と損失の範囲を 2 色の箱で示し、価格・変化・リスクリワード比を出す。"""
+        ax, add = self.ax, self.drawing_artists.append
+        (x0, entry), (x1, target), (_, stop) = xy
+        text = {"fontsize": 9, "ha": "center", "clip_on": True, "zorder": 4,
+                "bbox": {"facecolor": "white", "edgecolor": "none", "alpha": 0.75, "pad": 1}}
+        center = (x0 + x1) / 2
+        rows = (("目標", target, UP_COLOR, profit_colors()[0]), ("損切り", stop, DOWN_COLOR, profit_colors()[1]))
+        for name, price, box_color, text_color in rows:
+            add(ax.add_patch(Rectangle((x0, min(entry, price)), x1 - x0, abs(price - entry),
+                                       facecolor=to_rgba(box_color, 0.2), edgecolor="none")))
+            add(ax.text(center, price, f"{name} {self._price_text(price)}  {format_change(self.code, price, entry)}",
+                        color=text_color, va="bottom" if price >= entry else "top", **text))
+        add(ax.plot([x0, x1], [entry, entry], color=POSITION_LINE_COLOR, linewidth=LINE_WIDTH)[0])
+        ratio = risk_reward(entry, target, stop)
+        add(ax.text(center, entry, f"{'ロング' if kind == 'long' else 'ショート'} {self._price_text(entry)}"
+                                   + (f"  リスクリワード比 {ratio:.2f}" if ratio is not None else ""),
+                    color=TEXT, va="center", **text))
+
+    def _render_text(self, drawing: dict) -> None:
+        """文字のメモ。点が文字の左上になる。"""
+        ((x, y),) = self._xy_of(drawing["points"])
+        # parse_math=False: 「$」が入っていても数式として読まない
+        artist = self.ax.text(x, y, drawing["text"], color=drawing["color"], fontsize=TEXT_SIZE, ha="left", va="top",
+                              clip_on=True, parse_math=False, zorder=4)
+        self.text_artists[id(drawing)] = artist
+        self.drawing_artists.append(artist)
+
+    def _handles(self, drawing: dict) -> list[tuple[float, float]]:
+        """選択中の図形に出す点の印の位置。ロング・ショートは エントリー・目標・損切り・右端 の 4 つ。"""
+        xy = self._xy_of(drawing["points"])
+        if drawing["type"] in POSITION_KINDS:
+            xy.append((xy[1][0], xy[0][1]))
+        return xy
+
     def _render_handles(self, drawing: dict) -> None:
         """選択中の図形の点に、白丸の印を付ける。"""
-        xy = [(self._x_of(date), price) for date, price in drawing["points"]]
+        xy = self._handles(drawing)
         (handles,) = self.ax.plot(
             [x for x, _ in xy], [y for _, y in xy], "o", markersize=7,
             markerfacecolor="white", markeredgecolor=drawing["color"], markeredgewidth=1.5, zorder=5,
@@ -1107,7 +1261,7 @@ class ChartFrame(ttk.Frame):
         """作図中の図形を確定する。点が足りなければ取り消す。"""
         if not self.pending:
             return
-        needed = POINTS_NEEDED[self.pending["type"]] or MIN_PATH_POINTS
+        needed = CLICKS_NEEDED[self.pending["type"]] or MIN_PATH_POINTS
         if len(self.pending["points"]) >= needed:
             self.drawings.append(self.pending)
             self.selected = self.pending
@@ -1121,17 +1275,75 @@ class ChartFrame(ttk.Frame):
         self.pending = self.preview = None
         self._render_drawings()
 
+    def _position_points(self, kind: str, entry: Point) -> list[Point]:
+        """ロング・ショートを置いたときの点(エントリー・目標・損切り)。幅は見えている価格の範囲から決める。"""
+        low, high = self.ax.get_ylim()
+        risk = (high - low) * POSITION_RISK
+        if not self.rate_mode and entry.price > 0:  # 価格が 0 以下にならないようにする(金利はマイナスもある)
+            risk = min(risk, entry.price / (POSITION_REWARD + 1))
+        side = 1 if kind == "long" else -1
+        right = self.axis.position(entry) + POSITION_BARS
+        return [entry, self.axis.point_at(right, entry.price + side * risk * POSITION_REWARD),
+                self.axis.point_at(right, entry.price - side * risk)]
+
+    def _edit_text(self, drawing: dict) -> None:
+        """文字のメモの入力の画面を出す。新しいメモは、文字を入れたときだけ置く。空にしたメモは消す。"""
+        self.drag = None
+        code = self.code
+        text = ask_text(self, "メモ", drawing.get("text", ""))
+        if text is None or self.code != code:
+            self._render_drawings()
+            return
+        existing = any(d is drawing for d in self.drawings)
+        if not text.strip():
+            if existing:
+                self._remove_drawing(drawing)
+            return
+        drawing["text"] = text
+        if not existing:
+            self.drawings.append(drawing)
+        self.selected = drawing
+        self._render_drawings()
+        self._save_chart()
+
     def _move_drawing(self, event):
-        """ドラッグ量だけ図形を動かす。横方向は足の単位で動かし、チャートの外には出さない。"""
+        """ドラッグした分だけ、図形(点の印をつかんでいればその点だけ)を動かす。横は足の単位。未来へも動かせる。"""
         drag = self.drag
         x, y = self._data_at(event)
-        dx = round(x - drag["start"][0])
-        dy = y - drag["start"][1]
-        xs = [i for i, _ in drag["points"]]
-        dx = min(max(dx, -min(xs)), len(self.bars) - 1 - max(xs))
-        drag["drawing"]["points"] = [(self.bars.index[i + dx], p + dy) for i, p in drag["points"]]
+        if drag["handle"] is not None:
+            points = self._moved_handle(drag, round(x), y)
+        else:
+            dy = y - drag["start"][1]
+            xs = [self.axis.position(p) for p in drag["points"]]
+            dx = max(round(x - drag["start"][0]), -min(xs))
+            # 横に動かしていなければ、点の日付(違う足の種類で置いた点など)はそのまま残す
+            points = [self.axis.point_at(i + dx, p.price + dy) if dx else p._replace(price=p.price + dy)
+                      for i, p in zip(xs, drag["points"])]
+        drag["drawing"]["points"] = points
         drag["moved"] = True
         self._render_drawings()
+
+    def _moved_handle(self, drag: dict, x: int, y: float) -> list[Point]:
+        """つかんだ点だけを (x, y) に動かした点のリスト。"""
+        points, handle = list(drag["points"]), drag["handle"]
+        kind = drag["drawing"]["type"]
+        if kind not in POSITION_KINDS:
+            points[handle] = self.axis.point_at(x, y)
+            return points
+        # ロング・ショート: 目標と損切りがエントリーをまたがないように、右端が左端より左に来ないようにする
+        entry, target, stop = points
+        gap = abs(entry.price) * 1e-4 or 1e-6
+        side = 1 if kind == "long" else -1
+        if handle == 0:
+            low, high = sorted((target.price, stop.price))
+            x = min(x, self.axis.position(target) - 1)
+            return [self.axis.point_at(x, min(max(y, low + gap), high - gap)), target, stop]
+        if handle == 1:
+            return [entry, target._replace(price=side * max(side * y, side * entry.price + gap)), stop]
+        if handle == 2:
+            return [entry, target, stop._replace(price=side * min(side * y, side * entry.price - gap))]
+        x = max(x, self.axis.position(entry) + 1)
+        return [entry, self.axis.point_at(x, target.price), self.axis.point_at(x, stop.price)]
 
     def set_color(self, color: str) -> None:
         """図形の色を変える。選択中の図形があれば、その色も変える。"""
@@ -1216,8 +1428,7 @@ class ChartFrame(ttk.Frame):
     def _load_chart(self, code: str) -> None:
         """銘柄のファイルから、表示の設定と図形を読む。ファイルがなければ既定の表示・図形なし。"""
         data = load_chart(code)
-        saved = data.get("drawings") if data else None
-        self.drawings_by_code[code] = [d for d in map(_parse_drawing, saved if isinstance(saved, list) else []) if d]
+        self.drawings_by_code[code] = parse_drawings(data.get("drawings") if data else None)
         self.saved_display = valid_display(data.get("display") if data else None, chart_defaults())
         self._apply_display(self.saved_display)
         self.loaded_mtime = chart_mtime(code)
@@ -1233,6 +1444,8 @@ class ChartFrame(ttk.Frame):
         defaults = chart_defaults()
         display = {k: v for k, v in self.saved_display.items() if v != defaults.get(k)}
         drawings = self.drawings_by_code.get(self.code, [])
+        for drawing in drawings:  # 実際の足が追いついた未来の点は、足の日付だけの点に直す
+            drawing["points"] = [self.axis.settle(p) for p in drawing["points"]]
         try:
             if not drawings and not display:
                 delete_chart(self.code)
@@ -1316,13 +1529,13 @@ class ChartFrame(ttk.Frame):
                 var.set(state[key])
         self.oscillator_box.configure(state="readonly" if self.oscillator_on_var.get() else "disabled")
         self.condition_box.configure(state="readonly" if self.condition_on_var.get() else "disabled")
-        if _is_hex_color(state.get("color")):
+        if is_hex_color(state.get("color")):
             self.color = state["color"]
             self.color_indicator.configure(bg=self.color)
 
         saved = state.get("drawings")
         self.drawings_by_code = {
-            code: [d for d in map(_parse_drawing, drawings) if d]
+            code: parse_drawings(drawings)
             for code, drawings in (saved.items() if isinstance(saved, dict) else ())
             if isinstance(drawings, list)
         }
@@ -1344,17 +1557,32 @@ class ChartFrame(ttk.Frame):
                 return drawing
         return None
 
+    def _handle_at(self, px: float, py: float) -> int | None:
+        """画面上の位置にある、選択中の図形の点の印の番号。点が 1 つの図形は、図形全体の移動と同じなので None。"""
+        if self.selected is None or len(self.selected["points"]) < 2:
+            return None
+        pixels = self.ax.transData.transform(self._handles(self.selected))
+        distance, number = min((math.hypot(px - x, py - y), i) for i, (x, y) in enumerate(pixels))
+        return number if distance <= HANDLE_PIXELS else None
+
     def _hits(self, drawing: dict, p: tuple[float, float]) -> bool:
+        if drawing["type"] == "text":
+            artist = self.text_artists.get(id(drawing))
+            return artist is not None and artist.get_window_extent().contains(*p)
         to_pixels = self.ax.transData.transform
-        xy = [(self._x_of(date), price) for date, price in drawing["points"]]
+        xy = self._xy_of(drawing["points"])
         pts = [tuple(v) for v in to_pixels(xy)]
         kind = drawing["type"]
         if kind == "hline":
             return abs(p[1] - pts[0][1]) <= PICK_PIXELS
         if kind == "vline":
             return abs(p[0] - pts[0][0]) <= PICK_PIXELS
-        if kind == "rect":
-            (x0, y0), (x1, y1) = pts
+        if kind == "fib" and p[0] >= min(x for x, _ in pts) - PICK_PIXELS:
+            lines = to_pixels([(xy[0][0], price) for _, price in fib_lines(xy)])
+            if any(abs(p[1] - y) <= PICK_PIXELS for _, y in lines):
+                return True
+        if kind == "rect" or kind in POSITION_KINDS:
+            (x0, y0), (x1, y1) = pts if kind == "rect" else (pts[1], (pts[0][0], pts[2][1]))
             return (min(x0, x1) - PICK_PIXELS <= p[0] <= max(x0, x1) + PICK_PIXELS
                     and min(y0, y1) - PICK_PIXELS <= p[1] <= max(y0, y1) + PICK_PIXELS)
         if kind == "channel":
@@ -1363,7 +1591,7 @@ class ChartFrame(ttk.Frame):
                 return True
             segments = [base, parallel]
         else:
-            # トレンドラインとパス
+            # トレンドラインとパス、フィボナッチの始点と終点を結ぶ線
             segments = list(zip(pts, pts[1:]))
         return any(segment_distance(p, a, b) <= PICK_PIXELS for a, b in segments)
 

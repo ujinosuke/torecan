@@ -592,8 +592,9 @@ class TrainerFrame(ttk.Frame):
             messagebox.showerror("fina_techtrainer", "開始日が終わりより前になるように、株数は 1 以上にしてください。", parent=self)
             return
         name = self.strategy_var.get()
-        strategy = self.strategies[name]() if name in self.strategies else None
+        strategy = self.strategies.get(name)  # 「なし」なら None
         self.session = Session(self.code, self.daily, start, end, shares, self.mode_var.get(), strategy)
+        self.chart.clear_drawings()  # 前の訓練で描いた図形は残さない(未来の余白に出て、先の値動きの手がかりになるため)
         self.message_var.set(
             f"{index[start]:%Y-%m-%d} から開始。{index[end]:%Y-%m-%d} まで {end - start} 日進められます。"
         )

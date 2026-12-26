@@ -11,6 +11,7 @@ core_chartstore.py はチャートの「状態」(表示の設定と図形)の J
         出来高の段 出来高 + 20 本移動平均(価格:出来高 = 4:1 の高さ。詳細チャートと同じ比率)
                    FX は出来高がないので、この段を出さない(価格の段だけ。core_markets.has_volume)
     期間は直近 PERIOD_BARS 本(全銘柄で同じ)。縦軸は銘柄ごとに自動(形だけを見るので、絶対価格は比べない)
+    ユーザー設定のサムネイルで未来に図形があるときは、図形の右端が見えるところまで右へずらす
     縦横比は詳細チャートと同じ(11 : 6.5)。幅は WIDTH_PX(表示側で縮小する前提)
     シグナル発生日(合図の日)の足の上に ▼ の印を付ける。期間の外なら付けない
     色は全体設定(settings.json)の色の決まりに従う(core_settings.market_colors)
@@ -57,16 +58,17 @@ from matplotlib.figure import Figure
 from matplotlib.patches import FancyArrowPatch, Polygon, Rectangle
 from matplotlib.ticker import FuncFormatter, MaxNLocator
 
-from core_chartstore import channel_lines, load_chart
+from core_chartstore import POSITION_KINDS, channel_lines, fib_lines, load_chart, parse_drawings
 from core_gather import price_path_for, load_last_row, load_saved
 from core_indicators import BollingerBands, SMAEssential4, VolumeMA
-from core_markets import has_volume, is_rate
+from core_markets import has_volume, is_crypto, is_rate
 from core_monthly import monthly_bars, monthly_path_for, resample
 from core_settings import APP_DIR, Settings, current_settings, market_colors
+from core_timeaxis import TIMEFRAME_RULES, TimeAxis
 
 THUMBNAIL_DIR = APP_DIR / "cache" / "thumbnails"
 STYLE_VERSION = 2      # 描き方を変えたら上げる(古い PNG を使わないように)
-USER_VERSION = 2       # ユーザー設定のサムネイルの描き方を変えたら上げる
+USER_VERSION = 3       # ユーザー設定のサムネイルの描き方を変えたら上げる
 PERIOD_BARS = 120      # 描く足の本数(直近。約半年)
 WIDTH_PX = 640         # PNG の幅(ピクセル)
 ASPECT = 6.5 / 11      # 高さ ÷ 幅。詳細チャート(gui_chart の Figure(figsize=(11, 6.5)))と同じ
@@ -86,11 +88,10 @@ CHUNK_SIZE = 4
 USER_SINGLE = "single"   # 1 銘柄モード: チャートの足の種類で 1 枚
 USER_MULTI = "multi"     # マルチタイム: 日足・週足・月足を横に 3 枚並べた 1 枚の絵
 USER_MODES = {USER_SINGLE: "u1", USER_MULTI: "u3"}  # ファイル名の「合図の日」の欄に入れる印
-TIMEFRAME_RULES = {"日足": None, "週足": "W", "月足": "M"}  # gui_chart.TIMEFRAMES と同じ名前
 MULTI_TIMEFRAMES = ("日足", "週足", "月足")
-DRAWING_KINDS = {"hline", "vline", "trend", "rect", "channel", "path"}  # gui_chart の図形の種類
 # 段の見出し(日足・週足・月足)のフォント。gui_chart と同じ並び。目盛りの数字のフォントは変えない(固定表示の絵を変えないため)
 JAPANESE_FONTS = ["Yu Gothic", "Meiryo", "MS Gothic", "sans-serif"]
+POSITION_LINE_COLOR = "#787b86"  # ロング・ショートのエントリーの線(gui_chart と同じ)
 DRAWING_WIDTH = 1.1  # 図形の線の太さ(チャートの 1.4 を、小さい絵に合わせて細く)
 
 
@@ -295,12 +296,41 @@ def _style_axes(panes) -> None:
         a.tick_params(labelsize=7, length=2, pad=2)
 
 
-def _date_axis(bottom, dates: pd.Index, date_format: str) -> None:
-    """横軸は足の番号(休日の隙間を作らない)。日付は下の段にだけ出す。"""
+def _view(full: pd.DataFrame, style: ThumbnailStyle, axis: TimeAxis | None, drawings: tuple) -> tuple[int, float, float]:
+    """描く範囲(最初の足の番号, 横軸の左端, 右端)。左端・右端は、最初の足を 0 とした番号で返す。
+
+    ふだんは直近 style.period 本。未来に図形があれば、チャートを開いたときと同じように、その分だけ右へずらす。
+    """
+    count = len(full)
+    lo, hi = count - style.period - 1, count + 1
+    if axis is not None:
+        points = [p for kind, _, points in drawings if kind != "hline" for p in points]
+        lo, hi = axis.opening_view(points, style.period + 2, hi)
+    first = max(math.ceil(lo + 0.5), 0)  # 左端で足の実体が切れないように、半分以上はみ出す足は描かない
+    return first, max(lo, -1) - first, hi - first
+
+
+def _future_prices(axis: TimeAxis | None, drawings: tuple) -> list[float]:
+    """縦軸の範囲に収める、未来の図形の点の価格(水平線・垂直線は除く。gui_chart の _set_view と同じ)。"""
+    if axis is None:
+        return []
+    return [p.price for kind, _, points in drawings if kind not in ("hline", "vline") for p in points
+            if p.ahead and axis.position(p) > axis.last]
+
+
+def _date_axis(bottom, dates: pd.Index, date_format: str, axis: TimeAxis | None = None, offset: int = 0) -> None:
+    """横軸は足の番号(休日の隙間を作らない)。日付は下の段にだけ出す。未来を見せているときは、目安の日付も出す。"""
     n = len(dates)
+    future = axis is not None and bottom.get_xlim()[1] > n + 1  # 右へずらして、未来を見せているとき
     bottom.xaxis.set_major_locator(MaxNLocator(nbins=5, integer=True))
-    bottom.xaxis.set_major_formatter(FuncFormatter(
-        lambda v, _: f"{dates[round(v)]:{date_format}}" if 0 <= round(v) < n else ""))
+
+    def label(value: float, _) -> str:
+        i = round(value)
+        if 0 <= i < n:
+            return f"{dates[i]:{date_format}}"
+        return f"{axis.date_at(i + offset):{date_format}}" if future and i >= n else ""
+
+    bottom.xaxis.set_major_formatter(FuncFormatter(label))
 
 
 def _draw_title(ax, title: str | None) -> None:
@@ -313,17 +343,18 @@ def _draw_title(ax, title: str | None) -> None:
 
 
 def _draw_candles(fig: Figure, slot, full: pd.DataFrame, signal_date: pd.Timestamp | None, style: ThumbnailStyle,
-                  with_volume: bool, bollinger: bool, drawings: tuple = (), title: str | None = None,
-                  date_format: str = "%Y/%m/%d") -> None:
+                  with_volume: bool, bollinger: bool, drawings: tuple = (), axis: TimeAxis | None = None,
+                  title: str | None = None, date_format: str = "%Y/%m/%d") -> None:
     """slot(Figure の区画)に、足(full)の直近 style.period 本のローソク足・移動平均・出来高を描く。
 
+    未来に図形があれば、その分だけ右へずらした範囲を描く(_view)。
     移動平均は期間より前の足も使って計算し、描くのは直近の分だけにする(左端で線が切れないように)。
     """
     sma = SMAEssential4().compute(full)
     bands = BollingerBands().compute(full) if bollinger else None
     volume_ma = VolumeMA().compute(full)
-    bars = full.iloc[-style.period:]
-    offset = len(full) - len(bars)
+    offset, left, right = _view(full, style, axis, drawings)
+    bars = full.iloc[offset:]
     rows = slice(offset, None)
     n = len(bars)
     x = range(n)
@@ -369,8 +400,10 @@ def _draw_candles(fig: Figure, slot, full: pd.DataFrame, signal_date: pd.Timesta
     values = values[~pd.isna(values)]
     if values.size:
         low, high = min(low, values.min()), max(high, values.max())
+    prices = _future_prices(axis, drawings)
+    low, high = min([low, *prices]), max([high, *prices])
     pad = (high - low) * 0.05 or high * 0.01 or 1
-    ax.set_xlim(-1, n + 1)
+    ax.set_xlim(left, right)
     ax.set_ylim(low - pad, high + pad * 2.5)  # 上は ▼ の印の分だけ広めに空ける
 
     # 出来高
@@ -389,7 +422,7 @@ def _draw_candles(fig: Figure, slot, full: pd.DataFrame, signal_date: pd.Timesta
         ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v / 1e6:g}M"))
 
     dates = bars.index
-    _date_axis(bottom, dates, date_format)
+    _date_axis(bottom, dates, date_format, axis, offset)
 
     # 合図の日の印(足の上に ▼。後ろに薄い帯を敷いて、出来高の段でも位置が分かるようにする)
     if signal_date is not None and signal_date in dates:
@@ -398,41 +431,43 @@ def _draw_candles(fig: Figure, slot, full: pd.DataFrame, signal_date: pd.Timesta
             a.axvspan(i - 0.5, i + 0.5, color=MARK_BAND, alpha=0.12, linewidth=0, zorder=0.5)
         ax.plot([i], [bars["High"].iloc[i] + pad * 0.9], marker="v", markersize=8, color=MARK_COLOR,
                 markeredgecolor="white", markeredgewidth=0.6, linestyle="none", zorder=3)
-    _draw_drawings(ax, full.index, offset, drawings)
+    _draw_drawings(ax, axis, offset, drawings, style)
     _draw_title(ax, title)
 
 
 def _draw_rate(fig: Figure, slot, full: pd.DataFrame, style: ThumbnailStyle, drawings: tuple = (),
-               title: str | None = None, date_format: str = "%Y/%m/%d") -> None:
-    """slot に、金利の終値の折れ線(直近 style.period 本)を描く。"""
-    bars = full.iloc[-style.period:]
-    offset = len(full) - len(bars)
+               axis: TimeAxis | None = None, title: str | None = None, date_format: str = "%Y/%m/%d") -> None:
+    """slot に、金利の終値の折れ線(直近 style.period 本)を描く。未来に図形があれば、その分だけ右へずらす(_view)。"""
+    offset, left, right = _view(full, style, axis, drawings)
+    bars = full.iloc[offset:]
     n = len(bars)
     ax = fig.add_subplot(slot)
     _style_axes((ax,))
     ax.plot(range(n), bars["Close"], color=RATE_LINE_COLOR, linewidth=1.2)
-    low, high = bars["Close"].min(), bars["Close"].max()
+    prices = _future_prices(axis, drawings)
+    low, high = min([bars["Close"].min(), *prices]), max([bars["Close"].max(), *prices])
     pad = (high - low) * 0.08 or abs(high) * 0.02 or 0.05
-    ax.set_xlim(-1, n + 1)
+    ax.set_xlim(left, right)
     ax.set_ylim(low - pad, high + pad)
     ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
     ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.2f}%"))
-    _date_axis(ax, bars.index, date_format)
-    _draw_drawings(ax, full.index, offset, drawings)
+    _date_axis(ax, bars.index, date_format, axis, offset)
+    _draw_drawings(ax, axis, offset, drawings, style)
     _draw_title(ax, title)
 
 
 # ---- ユーザー設定のサムネイル(ウォッチリスト。チャートの表示の設定と図形をそのまま描く) ----
 
-def _x_of(index: pd.Index, offset: int, date: pd.Timestamp) -> int:
-    """日付を、描いている足の番号に直す(週足・月足では、その日を含む足。gui_chart の _x_of と同じ)。"""
-    return max(int(index.searchsorted(date, side="right")) - 1, 0) - offset
+def _draw_drawings(ax, axis: TimeAxis | None, offset: int, drawings: tuple, style: ThumbnailStyle) -> None:
+    """利用者がチャートに描いた図形を描く(描き方は gui_chart の _render と同じ。線は細め)。
 
-
-def _draw_drawings(ax, index: pd.Index, offset: int, drawings: tuple) -> None:
-    """利用者がチャートに描いた図形を描く(描き方は gui_chart の _render と同じ。線は細め)。"""
+    位置の計算はチャートと共通(core_timeaxis)。未来の図形は、右端まで見える範囲にずらして描く(_view)。
+    小さい絵なので、フィボナッチ・ロング・ショートの文字は出さない(文字のメモは user_view で除いてある)。
+    """
+    if axis is None:
+        return
     for kind, color, points in drawings:
-        xy = [(_x_of(index, offset, date), price) for date, price in points]
+        xy = [(axis.position(point) - offset, point.price) for point in points]
         line = {"color": color, "linewidth": DRAWING_WIDTH, "zorder": 2}
         if not xy:
             continue
@@ -455,6 +490,16 @@ def _draw_drawings(ax, index: pd.Index, offset: int, drawings: tuple) -> None:
             mid = [((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in zip(base, parallel)]
             ax.plot([mid[0][0], mid[1][0]], [mid[0][1], mid[1][1]], color=color, linewidth=0.6, linestyle="--",
                     zorder=2)
+        elif kind == "fib":
+            left = min(x for x, _ in xy)
+            for _, price in fib_lines(xy):
+                ax.plot([left, max(left, axis.last - offset) + 2], [price, price], **{**line, "linewidth": 0.7})
+        elif kind in POSITION_KINDS:
+            (x0, entry), (x1, target), (_, stop) = xy
+            for price, box_color in ((target, style.up_color), (stop, style.down_color)):
+                ax.add_patch(Rectangle((x0, min(entry, price)), x1 - x0, abs(price - entry),
+                                       facecolor=to_rgba(box_color, 0.2), edgecolor="none", zorder=2))
+            ax.plot([x0, x1], [entry, entry], color=POSITION_LINE_COLOR, linewidth=0.8, zorder=2)
         elif kind == "path":
             if len(xy) > 2:
                 ax.plot([x for x, _ in xy[:-1]], [y for _, y in xy[:-1]], **line)
@@ -470,11 +515,12 @@ class UserView:
     timeframe: str = "日足"
     bollinger: bool = False
     volume: bool = True
-    drawings: tuple = ()   # ((種類, 色, ((日付, 価格), ...)), ...)
+    drawings: tuple = ()   # ((種類, 色, (core_timeaxis.Point, ...)), ...)
 
     def digest(self) -> str:
         """状態のハッシュ(図形を描き直したり、表示を変えたりすると変わる。ファイル名に混ぜる)。"""
-        drawings = [[k, c, [[f"{d:%Y-%m-%d}", p] for d, p in pts]] for k, c, pts in self.drawings]
+        drawings = [[k, c, [[f"{p.date:%Y-%m-%d}", p.price] + ([p.ahead, p.timeframe] if p.ahead else [])
+                           for p in points]] for k, c, points in self.drawings]
         text = json.dumps([self.timeframe, self.bollinger, self.volume, drawings], ensure_ascii=False)
         return hashlib.sha1(text.encode()).hexdigest()[:10]
 
@@ -496,17 +542,10 @@ def user_view(code: str, settings: Settings | None = None) -> UserView:
                 return value
         return default
 
-    drawings = []
-    for item in data.get("drawings") or []:
-        try:
-            kind, color = str(item["type"]), str(item["color"])
-            points = tuple((pd.Timestamp(d), float(p)) for d, p in item["points"])
-        except (KeyError, TypeError, ValueError):
-            continue  # 壊れた図形は飛ばす(チャートの側も読まない)
-        if kind in DRAWING_KINDS and points:
-            drawings.append((kind, color, points))
+    drawings = tuple((d["type"], d["color"], tuple(d["points"]))
+                     for d in parse_drawings(data.get("drawings")) if d["type"] != "text")
     return UserView(pick("timeframe", str, "日足"), pick("bollinger", bool, False), pick("volume", bool, True),
-                    tuple(drawings))
+                    drawings)
 
 
 def bars_of(code: str, daily: pd.DataFrame, timeframe: str) -> pd.DataFrame:
@@ -526,13 +565,14 @@ def render_user(code: str, daily: pd.DataFrame, view: UserView, style: Thumbnail
         outer = fig.add_gridspec(1, len(timeframes))
         for i, timeframe in enumerate(timeframes):
             full = bars_of(code, daily, timeframe)
+            axis = TimeAxis(daily.index, full.index, timeframe, is_crypto(code))
             title = timeframe if len(timeframes) > 1 else None
             date_format = "%Y/%m" if timeframe == "月足" else "%Y/%m/%d"
             if is_rate(code):
-                _draw_rate(fig, outer[i], full, style, view.drawings, title, date_format)
+                _draw_rate(fig, outer[i], full, style, view.drawings, axis, title, date_format)
             else:
                 _draw_candles(fig, outer[i], full, None, style, has_volume(code) and view.volume, view.bollinger,
-                              view.drawings, title, date_format)
+                              view.drawings, axis, title, date_format)
         fig.savefig(path, dpi=DPI, format="png", facecolor="white")
     finally:
         fig.clear()
