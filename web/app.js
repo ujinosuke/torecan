@@ -342,8 +342,8 @@ function openFromHash() {
   let code = "";
   try { code = decodeURIComponent(location.hash.slice(1)); } catch { /* 壊れたアドレスは一覧を出す */ }
   document.body.classList.toggle("show-chart", Boolean(code));
-  if (!code) { document.title = "トレキャン"; return; }
-  if (code === state.code && state.data) return;
+  if (!code) { document.title = "トレキャン"; loadList(); return; } // 一覧に戻ったら、株価を読み直す
+  if (code === state.code && state.data) { loadChart(true); return; } // 同じ銘柄でも、PC での変更を読み直す
   state.code = code;
   state.timeframe = "";
   markCurrent();

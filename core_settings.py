@@ -25,10 +25,11 @@ import json
 import logging
 import os
 import sys
+import time
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
-__version__ = "0.1.014"
+__version__ = "0.1.015"
 
 APP_DIR = Path(__file__).resolve().parent  # プログラムのフォルダ(保存ファイルの置き場所)
 SETTINGS_PATH = APP_DIR / "settings.json"
@@ -161,13 +162,34 @@ def load_settings(path: Path | None = None) -> Settings:
     return parse_settings(data)
 
 
+REPLACE_TRIES = 40     # 保存ファイルを置き換えられないときに試す回数(0.05 秒おき。合わせて約 2 秒)
+REPLACE_WAIT = 0.05
+
+
+def replace_file(temporary: Path | str, path: Path | str) -> None:
+    """一時ファイルを保存ファイルに置き換える(os.replace)。
+
+    Windows では、ほかのプログラム(ブラウザ版の fina_web.py など)がそのファイルを読んでいる一瞬は
+    PermissionError になるので、少し待ってやり直す。それでもだめなら PermissionError のまま。
+    """
+    for _ in range(REPLACE_TRIES - 1):
+        try:
+            os.replace(temporary, path)
+            return
+        except PermissionError:
+            if sys.platform != "win32":  # ほかの OS では、待っても変わらない
+                raise
+            time.sleep(REPLACE_WAIT)
+    os.replace(temporary, path)
+
+
 def save_settings(settings: Settings, path: Path | None = None) -> None:
     """settings.json に保存する。途中で止まっても元のファイルが壊れないよう、別のファイルから置き換える。"""
     path = path or SETTINGS_PATH
     temporary = path.with_name(path.name + ".tmp")
     with open(temporary, "w", encoding="utf-8") as f:
         json.dump({"version": FORMAT_VERSION, **asdict(settings)}, f, ensure_ascii=False, indent=2)
-    os.replace(temporary, path)
+    replace_file(temporary, path)
 
 
 def update_settings(path: Path | None = None, **changes) -> Settings:
@@ -325,6 +347,25 @@ def _self_test() -> None:
         assert (loaded.auto_fetch, loaded.auto_fetch_jp_time, loaded.auto_fetch_us_time) == (False, "17:00", "07:00")
         assert parse_time("7:05") == "07:05" and parse_time("12:5") is None and parse_time(" 23:59 ") == "23:59"
         assert market_colors(Settings()) == (GREEN, RED) and market_colors(Settings("japan")) == (RED, GREEN)
+
+        # 置き換え: Windows でほかのプログラムが読んでいる間は待ってやり直し、読み終わったら成功する
+        source, target = Path(directory) / "new.tmp", Path(directory) / "saved"
+        source.write_text("new")
+        target.write_text("old")
+        real_replace, real_platform, calls = os.replace, sys.platform, []
+
+        def busy_replace(a, b):
+            calls.append(b)
+            if len(calls) < 3:
+                raise PermissionError("使用中")
+            real_replace(a, b)
+
+        os.replace, sys.platform = busy_replace, "win32"
+        try:
+            replace_file(source, target)
+        finally:
+            os.replace, sys.platform = real_replace, real_platform
+        assert len(calls) == 3 and target.read_text() == "new" and not source.exists()
 
         lock = Path(directory) / "test.lock"
         assert acquire_lock(lock) and lock.read_text() == str(os.getpid())

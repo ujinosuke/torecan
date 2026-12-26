@@ -27,9 +27,9 @@ marks はウォッチリストのサムネイルとグループ編集で付け�
 """
 
 import json
-import os
 
 from core_gather import BASE_DIR
+from core_settings import replace_file
 
 WATCHLIST_PATH = BASE_DIR / "watchlist.json"
 FORMAT_VERSION = 1
@@ -64,7 +64,7 @@ def write_watchlist(data: dict) -> None:
     temporary = WATCHLIST_PATH.with_name(WATCHLIST_PATH.name + ".tmp")
     with open(temporary, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(temporary, WATCHLIST_PATH)
+    replace_file(temporary, WATCHLIST_PATH)
 
 
 def watchlist_mtime() -> float | None:

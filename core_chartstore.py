@@ -18,14 +18,13 @@ display がない・欠けている項目は、ToreCan の設定のチャート�
 
 import json
 import math
-import os
 import re
 from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
 
-from core_settings import APP_DIR
+from core_settings import APP_DIR, replace_file
 from core_timeaxis import MAX_AHEAD, TIMEFRAME_RULES, Point
 
 CHART_DIR = APP_DIR / "charts"
@@ -82,7 +81,7 @@ def save_chart(code: str, display: dict | None, drawings: list[dict]) -> None:
     temporary = path.with_name(path.name + ".tmp")
     with open(temporary, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(temporary, path)
+    replace_file(temporary, path)
 
 
 def is_hex_color(value) -> bool:

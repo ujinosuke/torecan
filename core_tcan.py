@@ -74,6 +74,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from core_settings import replace_file
+
 EXTENSION = ".tcan"
 MAGIC = b"TCAN"
 VERSION = 2
@@ -374,7 +376,7 @@ def write(path: Path, df: pd.DataFrame, timeframe: int = TF_DAY) -> None:
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-        os.replace(temp, path)
+        replace_file(temp, path)
     except BaseException:
         try:
             os.unlink(temp)
