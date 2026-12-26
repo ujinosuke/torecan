@@ -1,0 +1,71 @@
+/* 色は gui_theme.py の値にそろえる(ブラウザからは Python の定数を読めないので、ここに 1 か所だけ書く) */
+:root {
+  --background: #F4F6F8; --card: #FFFFFF; --accent: #2563EB; --accent-light: #DBEAFE;
+  --text: #1F2937; --muted: #6B7280; --border: #E5E7EB; --field: #D1D5DB;
+  --up: #2e7d32; --down: #d32f2f; /* 起動時に全体設定の色(日本式・海外式)で置き換える */
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex; height: 100dvh; overflow: hidden; background: var(--background); color: var(--text);
+  font: 15px/1.4 "Yu Gothic UI", "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+button, input, select { font: inherit; color: inherit; }
+button { min-height: 40px; padding: 0 12px; border: 1px solid var(--field); border-radius: 6px; background: var(--card); white-space: nowrap; cursor: pointer; }
+button[aria-pressed="true"] { background: var(--accent-light); border-color: var(--accent); color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+#list-view { display: flex; flex-direction: column; flex: 0 0 320px; min-width: 0; background: var(--card); border-right: 1px solid var(--border); }
+#list-view header { display: grid; gap: 8px; padding: 8px; border-bottom: 1px solid var(--border); }
+#search, #group { width: 100%; min-height: 44px; padding: 0 10px; border: 1px solid var(--field); border-radius: 6px; background: var(--card); font-size: 16px; /* 16px 未満だと iPhone が入力時に拡大する */ }
+#stocks { flex: 1; margin: 0; padding: 0; overflow-y: auto; list-style: none; overscroll-behavior: contain; }
+#stocks button {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; width: 100%; min-height: 56px; padding: 8px 12px;
+  border: 0; border-bottom: 1px solid var(--border); border-radius: 0; text-align: left; align-content: center;
+}
+#stocks button[aria-current="true"] { background: var(--accent-light); }
+#stocks .name { overflow: hidden; text-overflow: ellipsis; }
+#stocks .code { color: var(--muted); font-size: 13px; }
+#stocks .price, #stocks .change { text-align: right; font-variant-numeric: tabular-nums; }
+#stocks .change { font-size: 13px; }
+.up { color: var(--up); } .down { color: var(--down); }
+#list-message, #chart-message { margin: 0; padding: 24px 16px; color: var(--muted); }
+
+#chart-view { display: flex; flex-direction: column; flex: 1; min-width: 0; background: var(--card); }
+#chart-view header { display: flex; align-items: center; gap: 12px; padding: 8px 12px 0; }
+#title { min-width: 0; }
+#name { margin: 0; overflow: hidden; font-size: 16px; text-overflow: ellipsis; white-space: nowrap; }
+#quote { margin: 0; font-variant-numeric: tabular-nums; }
+#back { display: none; }
+#tools { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px; }
+#timeframes { display: flex; }
+#timeframes button { border-radius: 0; margin-left: -1px; }
+#timeframes button:first-child { border-radius: 6px 0 0 6px; margin-left: 0; }
+#timeframes button:last-child { border-radius: 0 6px 6px 0; }
+#timeframes button[aria-pressed="true"] { z-index: 1; }
+#info { min-height: 36px; margin: 0; padding: 0 12px; color: var(--muted); font-size: 12px; line-height: 18px; font-variant-numeric: tabular-nums; }
+#chart { flex: 1; min-height: 0; }
+body.no-chart #chart-view > :not(#chart-message) { visibility: hidden; }
+body.no-chart #chart-message { order: -1; }
+
+/* スマホ: 一覧とチャートを切り替えて、画面いっぱいに出す */
+@media (max-width: 759px) {
+  #list-view { flex: 1; border-right: 0; }
+  #chart-view { display: none; }
+  body.show-chart #list-view { display: none; }
+  body.show-chart #chart-view { display: flex; }
+  #back { display: block; flex: none; }
+  #tools { gap: 5px; padding: 8px 10px; }
+  #tools button { padding: 0 6px; font-size: 14px; }
+  #info { min-height: 72px; } /* 指でなぞる間に行数が変わって、チャートの高さが動かないようにする */
+}
+/* スマホを横にしたとき: チャートの高さを残すため、見出しと操作を詰める */
+@media (max-height: 480px) {
+  #chart-view header { padding-top: 4px; }
+  #title { display: flex; gap: 12px; align-items: baseline; }
+  #tools { padding: 4px 12px; flex-wrap: nowrap; overflow-x: auto; }
+  #tools button, #back { min-height: 34px; }
+  #info { min-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+}

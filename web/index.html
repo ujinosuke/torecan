@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="トレキャン">
+<meta name="theme-color" content="#FFFFFF">
+<title>トレキャン</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside id="list-view">
+  <header>
+    <input id="search" type="search" placeholder="銘柄名・コードで探す" aria-label="銘柄を探す" autocomplete="off" enterkeyhint="search">
+    <select id="group" aria-label="グループ"></select>
+  </header>
+  <p id="list-message" role="status" hidden></p>
+  <ul id="stocks"></ul>
+</aside>
+<main id="chart-view">
+  <header>
+    <button id="back" type="button" aria-label="一覧に戻る">‹ 一覧</button>
+    <div id="title"><h1 id="name"></h1><p id="quote"></p></div>
+  </header>
+  <nav id="tools" aria-label="チャートの表示">
+    <span id="timeframes">
+      <button type="button" data-timeframe="日足">日足</button><button type="button" data-timeframe="週足">週足</button><button type="button" data-timeframe="月足">月足</button>
+    </span>
+    <button type="button" id="bollinger" aria-pressed="false">ボリンジャー</button>
+    <button type="button" id="rsi" aria-pressed="false">RSI</button>
+    <button type="button" id="latest">最新へ</button>
+  </nav>
+  <p id="info" aria-live="off"></p>
+  <div id="chart"></div>
+  <p id="chart-message" role="status">銘柄を選んでください。</p>
+</main>
+<script src="lib/lightweight-charts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
