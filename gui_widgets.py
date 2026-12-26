@@ -25,6 +25,7 @@ from tkinter import messagebox, ttk
 from core_markets import display_code
 from core_stocks import MAX_CANDIDATES, Stock, search_stocks
 from core_watchlist import MAX_CODES, RESERVED_NAMES, WATCHLIST_PATH, add_codes_counted, group_names, name_error
+from gui_theme import PAD, fonts
 
 CANDIDATE_ROWS = 8   # 候補の欄の高さ(行数)
 DROPDOWN_WIDTH = 44  # 重ねて出す候補の欄の幅(文字数)
@@ -299,3 +300,33 @@ class SortableTree(ttk.Frame):
         self.tree.delete(*self.tree.get_children())
         for iid, values, _keys, tags in rows:
             self.tree.insert("", "end", iid=iid, values=values, tags=tags)
+
+
+def ask_text(parent: tk.Misc, title: str, initial: str = "") -> str | None:
+    """複数行の文字を入力する小さな画面を出し、入力した文字を返す。取り消したら None。チャートのメモが使う。"""
+    window = tk.Toplevel(parent)
+    window.title(title)
+    window.transient(parent.winfo_toplevel())
+    frame = ttk.Frame(window, padding=PAD)
+    frame.pack(fill="both", expand=True)
+    buttons = ttk.Frame(frame)
+    buttons.pack(side="bottom", fill="x", pady=(PAD, 0))
+    box = tk.Text(frame, width=36, height=5, wrap="none", undo=True, font=fonts(parent)["body"])
+    box.pack(side="top", fill="both", expand=True)
+    box.insert("1.0", initial)
+    result: list[str] = []
+
+    def accept(_event=None):
+        result.append(box.get("1.0", "end-1c").strip("\n"))
+        window.destroy()
+        return "break"
+
+    ttk.Button(buttons, text="取消", command=window.destroy).pack(side="right")
+    ttk.Button(buttons, text="OK", style="Accent.TButton", command=accept).pack(side="right", padx=(0, PAD))
+    ttk.Label(buttons, text="Ctrl+Enter で OK", style="Muted.TLabel").pack(side="left")
+    box.bind("<Control-Return>", accept)
+    window.bind("<Escape>", lambda e: window.destroy())
+    box.focus_set()
+    window.grab_set()
+    window.wait_window()
+    return result[0] if result else None
