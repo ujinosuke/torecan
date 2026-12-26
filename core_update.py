@@ -49,6 +49,7 @@ import sys
 import threading
 import time
 import tempfile
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -65,7 +66,7 @@ from core_gather import (
     GATHER_LOCK, GatherBusy, GatherCancelled, Gatherer, commodity_codes, price_path_for, gather,
     latest_listed_stocks_csv, listed_codes, load_last_date, rate_codes,
 )
-from core_markets import CRYPTO, FX, JP, SYNTHETICS, US
+from core_markets import CRYPTO, FX, JP, SYNTHETICS, US, display_code
 from core_settings import APP_DIR, acquire_lock, load_settings, release_lock
 from core_watchlist import load_groups
 
@@ -244,7 +245,7 @@ def _run_update(codes: list[str], on_progress: Callable[[str, int, int], None] |
     started = time.time()
     settings = load_settings()  # ホームで設定を変えていることがあるので、読み直す
     if not acquire_lock(GATHER_LOCK):
-        raise GatherBusy("別の画面(ホームやコマンドライン)でデータ更新を実行中です")
+        raise GatherBusy("別の画面(ホーム・ブラウザ版・自動取得など)でデータ更新を実行中です")
     try:
         result = UpdateResult()
 
@@ -364,6 +365,48 @@ def summarize(stage: str, result: UpdateResult, stale: Callable[[str], bool] = i
         "stopped": stopped,
         "elapsed": round(result.elapsed, 1),
     }
+
+
+def fund_summary(result: UpdateResult) -> str:
+    """データ更新の結果の、会社指標の行。"""
+    fetched = [result.fund_priority, result.fund_rest]
+    saved = sum(f.saved for f in fetched)
+    failed = [f.code for r in fetched for f in r.failures]
+    text = f"会社指標: {saved:,} 銘柄を保存"
+    if result.priority:
+        text += f"(うちウォッチリスト・保有 {result.fund_priority.saved:,})"
+    if failed:
+        text += f"、失敗 {len(failed):,}({' '.join(failed[:5])}{' ほか' if len(failed) > 5 else ''})"
+    stopped = result.fund_rest.stopped or result.fund_priority.stopped
+    if stopped:
+        text += f"\n{stopped}"
+    elif result.fund_remaining:
+        text += f"。残り {result.fund_remaining:,} 銘柄は次の更新から(古い順)"
+    return text
+
+
+def result_text(result: UpdateResult) -> str:
+    """データ更新の結果の文(ホーム画面とブラウザ版に出す。1 行目が要約、2 行目からが内訳)。"""
+    prices = result.prices
+    counts = Counter(message.split("]")[0].lstrip("[") for message in prices.results.values())
+    text = "完了: " + "、".join(f"{k} {n:,}" for k, n in counts.items()) + f"(所要 {result.elapsed / 60:.1f} 分)"
+    failed = prices.failed()
+    if failed:
+        text += f"\n失敗した銘柄: {' '.join(display_code(c) for c in failed[:10])}{' ほか' if len(failed) > 10 else ''}"
+        # 失敗の理由(yfinance のエラー)。全銘柄が同じ理由なら、通信の問題(SSL・アクセス制限など)
+        reasons = prices.failure_reasons()
+        if reasons:
+            reason, n = reasons[0]
+            text += f"\n理由({n:,} 銘柄): {reason}"
+        if len(failed) == len(prices.results):
+            text += ("\nすべての銘柄が取得できませんでした。通信(SSL・プロキシ・アクセス制限)か、"
+                     "yfinance が古い可能性があります(pip install -U yfinance curl_cffi)。")
+    text += "\n" + fund_summary(result)
+    if result.monthly.saved or result.monthly.failed:  # 月足(20 年分)。取れなくても失敗には数えない
+        text += f"\n月足(20 年分): {len(result.monthly.saved):,} 銘柄を取り直し"
+        if result.monthly.failed:
+            text += f"、取れなかった {len(result.monthly.failed):,}"
+    return text
 
 
 def exit_code_of(record: dict) -> int:
@@ -521,6 +564,8 @@ def _self_test() -> None:
     record = summarize("jp", done, stale=lambda code: code in ("2065", "7203"))
     assert exit_code_of({**record, "stopped": ""}) == EXIT_OK  # 古い銘柄の失敗だけなら成功
     assert "古い銘柄" in describe_record({**record, "stage": "jp", "status": "ok"})
+    text = result_text(done)
+    assert text.startswith("完了: 更新 1、失敗 2(所要 0.0 分)\n失敗した銘柄: 2065 7203\n") and "会社指標: 0" in text, text
     # 最終日が古い銘柄の判定(実データに頼らず、一時フォルダの株価ファイルで確かめる)
     global price_path_for
     real_path_for = price_path_for

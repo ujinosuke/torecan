@@ -21,6 +21,10 @@ button[aria-pressed="true"] { background: var(--accent-light); border-color: var
 #list-view { display: flex; flex-direction: column; flex: 0 0 320px; min-width: 0; background: var(--card); border-right: 1px solid var(--border); }
 #list-view header { display: grid; gap: 8px; padding: 8px; border-bottom: 1px solid var(--border); }
 #search, #group { width: 100%; min-height: 44px; padding: 0 10px; border: 1px solid var(--field); border-radius: 6px; background: var(--card); font-size: 16px; /* 16px 未満だと iPhone が入力時に拡大する */ }
+#group-row { display: flex; gap: 8px; }
+#group { flex: 1; min-width: 0; }
+#update { min-width: 64px; }
+#update.running { border-color: var(--accent); color: var(--accent); }
 #stocks { flex: 1; margin: 0; padding: 0; overflow-y: auto; list-style: none; overscroll-behavior: contain; }
 #stocks button {
   display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; width: 100%; min-height: 56px; padding: 8px 12px;
@@ -84,16 +88,24 @@ body.grid #back { display: block; } /* サムネイルに戻る */
 #draw-hint { margin: 0; font-size: 13px; }
 #draw-hint.error { color: var(--down); }
 #draw-actions { display: flex; gap: 6px; min-height: 40px; }
-#dialog { width: min(360px, calc(100vw - 32px)); padding: 16px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); }
-#dialog::backdrop { background: rgb(31 41 55 / 0.4); }
-#dialog h2 { margin: 0 0 8px; font-size: 16px; }
-#dialog p { margin: 0 0 8px; }
-#dialog-error { color: var(--down); }
-#dialog-error:empty { display: none; }
+#dialog, #update-dialog { width: min(360px, calc(100vw - 32px)); padding: 16px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); }
+#dialog::backdrop, #update-dialog::backdrop { background: rgb(31 41 55 / 0.4); }
+#dialog h2, #update-dialog h2 { margin: 0 0 8px; font-size: 16px; }
+#dialog p, #update-dialog p { margin: 0 0 8px; }
+#dialog-error, #update-error { color: var(--down); }
+#dialog-error:empty, #update-error:empty { display: none; }
 #dialog input, #dialog textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--field); border-radius: 6px; font-size: 16px; }
 #dialog-code { font-variant-numeric: tabular-nums; letter-spacing: 0.2em; }
-#dialog form > div { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
-#dialog-ok { border-color: var(--accent); background: var(--accent); color: #FFFFFF; }
+#dialog form > div, #update-dialog .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+#update-text { white-space: pre-line; overflow-wrap: anywhere; }
+#update-dialog { max-height: calc(100dvh - 32px); overflow-y: auto; }
+#update-dialog progress { width: 100%; accent-color: var(--accent); }
+#update-dialog summary { padding: 8px 0; cursor: pointer; }
+#update-dialog ul { max-height: 40dvh; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+#update-dialog li { padding: 6px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+#update-dialog li span { display: block; color: var(--muted); font-size: 13px; }
+#update-auto p { white-space: pre-line; font-size: 13px; } #update-auto .problem { color: var(--down); }
+#update-go.start, #dialog-ok { border-color: var(--accent); background: var(--accent); color: #FFFFFF; }
 /* 銘柄を開けないとき: 「一覧」に戻るボタンと、理由だけを出す */
 body.no-chart #chart-view > :not(#chart-message):not(header), body.no-chart #title, body.no-chart #draw { display: none; }
 

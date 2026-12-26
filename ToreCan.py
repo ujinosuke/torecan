@@ -658,29 +658,7 @@ class DataCard:
             _, result, elapsed = message
             self._set_result(fund_all_summary(result, elapsed))
         elif kind == "done":
-            result = message[1]
-            gatherer, elapsed = result.prices, result.elapsed
-            counts = defaultdict(int)
-            for text in gatherer.results.values():
-                counts[text.split("]")[0].lstrip("[")] += 1
-            text = "、".join(f"{k} {n:,}" for k, n in counts.items()) + f"(所要 {elapsed / 60:.1f} 分)"
-            failed = gatherer.failed()
-            if failed:
-                text += f"\n失敗した銘柄: {' '.join(display_code(c) for c in failed[:10])}{' ほか' if len(failed) > 10 else ''}"
-                # 失敗の理由(yfinance のエラー)。全銘柄が同じ理由なら、通信の問題(SSL・アクセス制限など)
-                reasons = gatherer.failure_reasons()
-                if reasons:
-                    reason, n = reasons[0]
-                    text += f"\n理由({n:,} 銘柄): {reason}"
-                if len(failed) == len(gatherer.results):
-                    text += ("\nすべての銘柄が取得できませんでした。通信(SSL・プロキシ・アクセス制限)か、"
-                             "yfinance が古い可能性があります(pip install -U yfinance curl_cffi)。")
-            text += "\n" + fund_summary(result)
-            if result.monthly.saved or result.monthly.failed:  # 月足(20 年分)。取れなくても失敗には数えない
-                text += f"\n月足(20 年分): {len(result.monthly.saved):,} 銘柄を取り直し"
-                if result.monthly.failed:
-                    text += f"、取れなかった {len(result.monthly.failed):,}"
-            self._set_result("完了: " + text)
+            self._set_result(core_update.result_text(message[1]))
         elif kind == "cancelled":
             self.result_var.set("中止しました(取得済みの銘柄は保存されています)。")
         elif kind == "busy":
@@ -689,24 +667,6 @@ class DataCard:
             self.result_var.set(f"データ更新でエラーが起きました: {message[1]}")
         self.check_status()
         self.home.asset_card.refresh()
-
-
-def fund_summary(result: core_update.UpdateResult) -> str:
-    """データ更新の結果の、会社指標の行。"""
-    fetched = [result.fund_priority, result.fund_rest]
-    saved = sum(f.saved for f in fetched)
-    failed = [f.code for r in fetched for f in r.failures]
-    text = f"会社指標: {saved:,} 銘柄を保存"
-    if result.priority:
-        text += f"(うちウォッチリスト・保有 {result.fund_priority.saved:,})"
-    if failed:
-        text += f"、失敗 {len(failed):,}({' '.join(failed[:5])}{' ほか' if len(failed) > 5 else ''})"
-    stopped = result.fund_rest.stopped or result.fund_priority.stopped
-    if stopped:
-        text += f"\n{stopped}"
-    elif result.fund_remaining:
-        text += f"。残り {result.fund_remaining:,} 銘柄は次の更新から(古い順)"
-    return text
 
 
 def fund_all_summary(result: core_fundamentals.FetchResult, elapsed: float) -> str:

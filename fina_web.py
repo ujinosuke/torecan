@@ -3,8 +3,8 @@
 PC でこのプログラムを動かしている間、同じ Wi-Fi の端末や、Tailscale(VPN)でつないだ自分の端末のブラウザから見られる。
 株価データ・ウォッチリスト・図形は、PC のファイルをそのまま読む。
 図形は、登録した端末からだけ描ける(PC と同じ charts フォルダに保存する)。
-ほかに書くのは、サムネイルのキャッシュ(cache/thumbnails。PC と共通)とログだけ。
-株価の更新は、今までどおりホームの「データを更新」か自動取得で行う。
+ほかに書くのは、株価の更新で取ったデータと、サムネイルのキャッシュ(cache/thumbnails。PC と共通)・ログだけ。
+株価の更新も、登録した端末から始められる(取るのは PC。ホームの「データを更新」と同じ core_update.run_update)。
 
 使い方:
     python fina_web.py                # 起動して、ブラウザで開くアドレスを表示する(終わるときは Ctrl+C)
@@ -18,8 +18,8 @@ PC でこのプログラムを動かしている間、同じ Wi-Fi の端末や�
     同じ Wi-Fi にいる人は誰でも見られるので、保有一覧・資産は出さない。インターネットには公開しないこと。
     名前(Host)も確かめる(外のサイトが、ブラウザを通してこのサーバーの中身を読むのを防ぐ)。
 
-図形を描ける端末:
-    起動のたびに変わる 6 桁の番号を PC の画面に出す。端末で最初に「描く」を押したときにこの番号を入れると、
+図形を描く・株価を更新できる端末:
+    起動のたびに変わる 6 桁の番号を PC の画面に出す。端末で最初に「描く」か「更新を始める」を押したときにこの番号を入れると、
     その端末を登録する(Cookie に鍵を入れる。サーバーを起動し直しても登録は残る)。
     鍵は web_key.json に保存する(git 管理外)。このファイルを消して起動し直すと、全部の端末の登録が外れる。
 
@@ -30,8 +30,10 @@ PC でこのプログラムを動かしている間、同じ Wi-Fi の端末や�
                 /api/thumbnail    サムネイル(PNG)。PC のウォッチリストの「一覧」「マルチタイム」と同じ絵
                 /api/search       銘柄の検索
                 /api/chart        足・移動平均線・ボリンジャーバンド・出来高・RSI・保存した図形
+                /api/update       株価の更新の進み具合と結果
                 /api/pair         端末の登録(POST)
                 /api/drawing      図形の追加・変更・削除(POST。登録した端末だけ)
+                /api/update       株価の更新を始める・中止する(POST。登録した端末だけ)
     計算はすべて core_ のプログラムを使い、値は gui_chart.py と同じになる。
 """
 
@@ -47,6 +49,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import replace
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
@@ -57,11 +60,15 @@ from urllib.parse import parse_qs, urlsplit
 import pandas as pd
 
 import core_log
+import core_update
 from core_chartstore import (
     DRAW_COLORS, FIB_LEVELS, drawing_id, is_hex_color, load_chart, parse_drawing, parse_drawings, serialize_drawings,
     update_chart,
 )
-from core_gather import LISTED_STOCKS_DIR, load_saved, price_path_for, resolve_code
+from core_gather import (
+    GATHER_LOCK, LISTED_STOCKS_DIR, STOCK_DATABASE_DIR, GatherBusy, GatherCancelled, load_saved, price_path_for,
+    resolve_code,
+)
 from core_indicators import BollingerBands, SMAEssential4, VolumeMA
 from core_markets import (
     display_code, format_change, format_price, has_volume, is_crypto, is_fx, is_rate, price_digits,
@@ -69,7 +76,7 @@ from core_markets import (
 from core_monthly import load_monthly, monthly_bars, resample
 from core_oscillators import RSI
 from core_settings import (
-    APP_DIR, Settings, __version__, load_settings, market_colors, profit_colors, replace_file,
+    APP_DIR, Settings, __version__, load_settings, lock_owner, market_colors, profit_colors, replace_file,
 )
 from core_stocks import load_listed, load_stock_names, search_stocks, stock_index
 from core_thumbnails import USER_MULTI, USER_SINGLE, cached_path, current_style, make_thumbnail
@@ -86,6 +93,8 @@ MAX_BODY = 64 * 1024                  # 受け取るデータの大きさの上�
 MAX_POINTS = 200                      # 図形 1 つの点の数の上限
 MAX_TEXT = 1000                       # メモの文字数の上限
 THUMBNAIL_MODES = (USER_SINGLE, USER_MULTI)  # サムネイルの表示(一覧 / マルチタイム)
+MAX_FAILURES = 300     # 更新の結果に出す、失敗した銘柄の数の上限
+STOP_WAIT = 90         # 終わるときに、株価の更新が止まるのを待つ秒数の上限
 SEARCH_LIMIT = 30      # 検索で返す銘柄の数
 INITIAL_BARS = 120     # 最初に表示する足の本数(gui_chart と同じ)
 RIGHT_MARGIN = 4       # 開いたときの右端の余白(足の本数。gui_chart と同じ)
@@ -96,6 +105,7 @@ STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/draw.js": ("draw.js", "text/javascript; charset=utf-8"),
+    "/update.js": ("update.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/lib/lightweight-charts.js": ("lib/lightweight-charts.standalone.production.js", "text/javascript; charset=utf-8"),
 }
@@ -359,10 +369,106 @@ def edit_drawing(request: dict) -> dict:
     return {"drawings": drawings, "id": drawing_id(new[0]) if new else None}
 
 
+# ---- 株価の更新 ----
+
+class Updater:
+    """株価の更新を裏のスレッドで動かし、進み具合と結果を覚えておく(端末の画面を閉じても続く)。
+
+    中身はホームの「データを更新」と同じ core_update.run_update。gather.lock で、ホーム・自動取得と重ならない。
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()  # 下の値を守る
+        self.thread: threading.Thread | None = None
+        self.cancel = threading.Event()
+        # state: idle(まだ動かしていない)/ running / done / cancelled / busy(別の画面で更新中だった)/ error
+        self.values = {"state": "idle", "stage": "", "done": 0, "total": 0, "priority_done": False, "text": "",
+                       "failures": [], "started_at": None, "finished_at": None}
+
+    def status(self) -> dict:
+        """画面に出す今の状態。other は、ホームか自動取得が更新中か。auto は自動取得の直近の結果。"""
+        with self.lock:
+            values = dict(self.values)
+        records = sorted(core_update.load_records().values(), key=lambda r: str(r.get("finished_at", "")), reverse=True)
+        return values | {
+            "cancelling": values["state"] == "running" and self.cancel.is_set(),
+            "other": values["state"] != "running" and lock_owner(GATHER_LOCK) is not None,
+            "auto": [{"text": core_update.describe_record(r), "problem": core_update.record_is_problem(r)}
+                     for r in records]}
+
+    def _set(self, **values) -> None:
+        with self.lock:
+            self.values.update(values)
+
+    def start(self) -> None:
+        with self.lock:  # 続けて 2 回押されても、1 つしか動かさない(gather.lock は同じプロセスの中では防げない)
+            if self.values["state"] == "running":
+                raise Conflict("すでに更新しています。")
+            if lock_owner(GATHER_LOCK) is not None:
+                raise Conflict("PC のホームか自動取得が更新しています。終わってから始めてください。")
+            self.cancel.clear()
+            self.values.update(state="running", stage="", done=0, total=0, priority_done=False, text="", failures=[],
+                               started_at=time.strftime("%Y-%m-%dT%H:%M:%S"), finished_at=None)
+            self.thread = threading.Thread(target=self._work, name="update", daemon=True)
+            self.thread.start()
+
+    def _work(self) -> None:
+        failures = []
+        try:
+            with core_update.keep_awake():  # 更新が終わるまで、PC をスリープさせない
+                codes, _ = core_update.stage_codes("all")
+                STOCK_DATABASE_DIR.mkdir(parents=True, exist_ok=True)
+                result = core_update.run_update(
+                    codes, on_progress=lambda stage, done, total: self._set(stage=stage, done=done, total=total),
+                    cancel=self.cancel, on_priority_done=lambda: self._set(priority_done=True), trigger="ブラウザ")
+            state, text = "done", core_update.result_text(result)
+            failures = self._failures(result.prices)
+        except GatherCancelled:
+            state, text = "cancelled", "中止しました(取得済みの銘柄は保存されています)。"
+        except GatherBusy as e:  # 始めるのと同時に、ホームか自動取得が始めた
+            state, text = "busy", str(e)
+        except FileNotFoundError as e:  # 銘柄一覧がない
+            state, text = "error", str(e)
+        except Exception as e:  # noqa: BLE001  通信の失敗など。サーバーは止めず、画面に出す
+            log.exception("株価の更新でエラー")
+            state, text = "error", f"データ更新でエラーが起きました: {type(e).__name__}: {e}"
+        self._set(state=state, text=text, failures=failures, finished_at=time.strftime("%Y-%m-%dT%H:%M:%S"))
+
+    @staticmethod
+    def _failures(prices) -> list[dict]:
+        """株価を取れなかった銘柄。上場廃止などで最終日が古い銘柄(old)は後ろに並べる。"""
+        names, _ = _stocks(_listed_stamp())
+        rows = [{"display": display_code(code), "name": names.get(code, ""), "old": core_update.is_stale(code),
+                 "reason": prices.results[code].removeprefix("[失敗] ")} for code in prices.failed()]
+        return sorted(rows, key=lambda row: row["old"])[:MAX_FAILURES]
+
+    def stop(self) -> None:
+        """中止を頼む。株価は今の 100 銘柄、会社指標は今の銘柄が終わったら止まる。"""
+        self.cancel.set()
+
+    def close(self) -> None:
+        """サーバーを終えるとき。更新中なら中止して、止まるのを待つ。"""
+        if self.thread is not None and self.thread.is_alive():
+            print("株価の更新を中止しています(取得済みの銘柄は保存されます)…", flush=True)
+            self.stop()
+            self.thread.join(STOP_WAIT)
+
+
+def change_update(updater: Updater, request: dict) -> dict:
+    """株価の更新を始める(start)・中止する(cancel)。"""
+    if request.get("op") == "start":
+        updater.start()
+    elif request.get("op") == "cancel":
+        updater.stop()
+    else:
+        raise BadRequest("操作が正しくありません。")
+    return updater.status()
+
+
 # ---- 端末の登録 ----
 
 class Devices:
-    """図形を描ける端末の登録。番号(起動のたびに変わる)を入れた端末に、鍵の Cookie を渡す。"""
+    """図形を描く・株価を更新できる端末の登録。番号(起動のたびに変わる)を入れた端末に、鍵の Cookie を渡す。"""
 
     def __init__(self, path: Path = KEY_PATH):
         self.code = f"{secrets.randbelow(10 ** 6):06d}"
@@ -446,7 +552,7 @@ def api(path: str, query: dict[str, str]):
 
 
 class Handler(BaseHTTPRequestHandler):
-    """GET(見る)と、POST(端末の登録・図形の保存)に答える。"""
+    """GET(見る)と、POST(端末の登録・図形の保存・株価の更新)に答える。"""
 
     server_version = "ToreCan"
     sys_version = ""
@@ -484,10 +590,13 @@ class Handler(BaseHTTPRequestHandler):
                     raise BadRequest("番号が違います。PC の画面に出ている 6 桁の番号を入れてください。")
                 log.info("端末を登録: %s", self.client_address[0])
                 self._json({"can_draw": True}, cookie=f"{COOKIE}={devices.key}; Max-Age={COOKIE_SECONDS}; Path=/; HttpOnly; SameSite=Strict")
-            elif path != "/api/drawing":
+            elif path not in ("/api/drawing", "/api/update"):
                 self._json({"error": "ページがありません。"}, HTTPStatus.NOT_FOUND)
             elif not devices.allowed(self.headers.get("Cookie")):
                 self._json({"error": "この端末はまだ登録されていません。"}, HTTPStatus.UNAUTHORIZED)
+            elif path == "/api/update":
+                log.info("株価の更新(%r): %s", request.get("op"), self.client_address[0])
+                self._json(change_update(self.server.updater, request))
             else:
                 self._json(edit_drawing(request))
         except (BadRequest, UnicodeDecodeError, json.JSONDecodeError) as e:
@@ -498,7 +607,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, HTTPStatus.CONFLICT)
         except Exception:  # noqa: BLE001  ファイルに書けないなど
             log.exception("%s の処理に失敗しました", path)
-            self._json({"error": "保存できませんでした。くわしくは PC の logs フォルダのログを見てください。"},
+            self._json({"error": "処理できませんでした。くわしくは PC の logs フォルダのログを見てください。"},
                        HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def do_GET(self):  # noqa: N802  名前は http.server の決まり
@@ -511,7 +620,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send((WEB_DIR / name).read_bytes(), content_type)
             return
         try:
-            result = api(url.path, query)
+            result = self.server.updater.status() if url.path == "/api/update" else api(url.path, query)
         except NotFound as e:
             self._json({"error": str(e)}, HTTPStatus.NOT_FOUND)
         except Exception:  # noqa: BLE001  壊れたファイルなど。サーバーは止めず、くわしい内容はログに残す
@@ -563,6 +672,7 @@ class Server(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], devices: Devices):
         super().__init__(address, Handler)
         self.devices = devices
+        self.updater = Updater()
 
 
 def addresses() -> list[str]:
@@ -579,6 +689,50 @@ def addresses() -> list[str]:
     except OSError:
         pass
     return [a for a in dict.fromkeys(found) if allowed_client(a) and not a.startswith("127.")]
+
+
+def _selftest_update() -> None:
+    """株価の更新(通信はしない。取得の関数を差し替えて、進み具合・結果・中止・二重の開始を確かめる)。"""
+    real = core_update.run_update, core_update.stage_codes, STOCK_DATABASE_DIR
+    go = threading.Event()
+
+    def fake(codes, on_progress, cancel, on_priority_done, trigger):
+        on_progress("株価(残り)", 1, 2)
+        on_priority_done()
+        go.wait(10)
+        if cancel.is_set():
+            raise GatherCancelled()
+        result = core_update.UpdateResult()
+        result.prices.results = {"1301": "[更新] 1 日分を追加", "0000": "[失敗] データを取得できません"}
+        return result
+
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            globals()["STOCK_DATABASE_DIR"] = Path(directory)
+            core_update.run_update, core_update.stage_codes = fake, lambda stage: (["1301", "0000"], "")
+            updater = Updater()
+            assert updater.status()["state"] == "idle"
+            for cancelled in (False, True):
+                go.clear()
+                updater.start()
+                try:
+                    updater.start()
+                except Conflict:
+                    pass
+                else:
+                    raise AssertionError("二重に始められる")
+                if cancelled:
+                    updater.stop()
+                    assert updater.status()["cancelling"]
+                go.set()
+                updater.thread.join(10)
+                status = updater.status()
+                assert status["state"] == ("cancelled" if cancelled else "done"), status
+                assert status["finished_at"] and status["priority_done"] and status["done"] == 1
+                assert [f["reason"] for f in status["failures"]] == ([] if cancelled else ["データを取得できません"])
+            core_update.stage_codes = real[1]
+    finally:
+        core_update.run_update, core_update.stage_codes, globals()["STOCK_DATABASE_DIR"] = real
 
 
 def _selftest() -> None:
@@ -616,6 +770,7 @@ def _selftest() -> None:
         except BadRequest:
             continue
         raise AssertionError(points)
+    _selftest_update()
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "web_key.json"
         devices = Devices(path)
@@ -654,7 +809,7 @@ def main(argv: list[str]) -> int:
             place = "外出先(Tailscale)" if ipaddress.ip_address(address) in TAILSCALE else "同じ Wi-Fi の端末"
             print(f"  {place}  http://{address}:{args.port}/")
         print("同じ Wi-Fi にいる人は誰でも見られます。公共の Wi-Fi では使わないでください。")
-    print(f"図形を描く端末の登録番号  {server.devices.code}  (端末で最初に「描く」を押したときに入れます。人に教えないでください)")
+    print(f"図形を描く・株価を更新する端末の登録番号  {server.devices.code}  (端末で最初に「描く」か「更新を始める」を押したときに入れます。人に教えないでください)")
     print("終わるときは Ctrl+C を押してください。")
     log.info("Web サーバーを起動(ポート %d%s)", args.port, "、この PC だけ" if args.local else "")
     try:
@@ -662,6 +817,7 @@ def main(argv: list[str]) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        server.updater.close()
         server.server_close()
         log.info("Web サーバーを終了")
     return 0

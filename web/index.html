@@ -14,7 +14,10 @@
 <aside id="list-view">
   <header>
     <input id="search" type="search" placeholder="銘柄名・コードで探す" aria-label="銘柄を探す" autocomplete="off" enterkeyhint="search">
-    <select id="group" aria-label="グループ"></select>
+    <div id="group-row">
+      <select id="group" aria-label="グループ"></select>
+      <button id="update" type="button">更新</button>
+    </div>
     <div id="modes" role="group" aria-label="銘柄の並べ方">
       <button type="button" data-mode="">リスト</button><button type="button" data-mode="single">一覧</button><button type="button" data-mode="multi">マルチタイム</button>
     </div>
@@ -65,8 +68,18 @@
     <div><button type="button" id="dialog-cancel">やめる</button><button type="submit" id="dialog-ok"></button></div>
   </form>
 </dialog>
+<dialog id="update-dialog" aria-labelledby="update-title">
+  <h2 id="update-title">株価の更新</h2>
+  <p id="update-text" role="status"></p>
+  <progress id="update-progress" max="1" value="0" aria-label="進み具合" hidden></progress>
+  <details id="update-failures" hidden><summary></summary><ul></ul></details>
+  <details id="update-auto" hidden><summary>自動取得の直近の結果</summary><div></div></details>
+  <p id="update-error" role="alert"></p>
+  <div class="actions"><button type="button" id="update-close">閉じる</button><button type="button" id="update-go"></button></div>
+</dialog>
 <script src="lib/lightweight-charts.js"></script>
 <script src="app.js"></script>
 <script src="draw.js"></script>
+<script src="update.js"></script>
 </body>
 </html>

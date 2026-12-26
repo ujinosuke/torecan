@@ -315,7 +315,7 @@ class GatherCancelled(Exception):
 
 
 class GatherBusy(Exception):
-    """別の画面(ホームやコマンドライン)でデータ更新を実行中。"""
+    """別の画面(ホーム・ブラウザ版・自動取得など)でデータ更新を実行中。"""
 
 
 class Gatherer:
@@ -429,7 +429,7 @@ def gather(codes: list[str], on_progress: Callable[[int, int], None] | None = No
     if not lock:
         return _gather(codes, Gatherer(on_progress, cancel, len(codes)))
     if not acquire_lock(GATHER_LOCK):
-        raise GatherBusy("別の画面(ホームやコマンドライン)でデータ更新を実行中です")
+        raise GatherBusy("別の画面(ホーム・ブラウザ版・自動取得など)でデータ更新を実行中です")
     try:
         return _gather(codes, Gatherer(on_progress, cancel, len(codes)))
     finally:

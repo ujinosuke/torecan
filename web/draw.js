@@ -555,11 +555,11 @@ const Draw = (() => {
     else save("delete", undefined, d.id); // 空にしたメモは消す(PC と同じ)
   });
   window.addEventListener("keydown", (e) => {
-    if (!s.on || $("dialog").open || /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
+    if (!s.on || document.querySelector("dialog[open]") || /^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
     if (e.key === "Escape") { if (s.draft) cancel(); else { s.selected = null; showBar(); } }
     if (e.key === "Delete" || e.key === "Backspace") remove();
     if (e.key === "Enter" && e.target.tagName !== "BUTTON" && s.draft && draftReady(s.draft) && !s.saving) saveDraft();
   });
 
-  return { attach, cancel, close, busy: () => Boolean(s.drag || s.saving) };
+  return { attach, pair, cancel, close, busy: () => Boolean(s.drag || s.saving) };
 })();
