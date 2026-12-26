@@ -82,8 +82,8 @@ from core_gather import price_path_for, load_saved, resolve_code
 from core_monthly import load_monthly, monthly_bars, resample  # 足のまとめ方はサムネイルと共通(core_monthly)
 from core_markets import display_code, format_change, has_volume, is_commodity, is_crypto, is_fx, is_rate, price_digits
 from core_chartstore import (
-    MIN_PATH_POINTS, POSITION_KINDS, channel_lines, chart_mtime, delete_chart, fib_lines, is_hex_color, load_chart,
-    parse_drawings, risk_reward, save_chart, serialize_drawings,
+    DRAW_COLORS, MIN_PATH_POINTS, POSITION_KINDS, channel_lines, chart_mtime, drawing_id, fib_lines, is_hex_color,
+    load_chart, merge_drawings, parse_drawing, parse_drawings, risk_reward, serialize_drawings, update_chart,
 )
 from core_settings import app_title, load_settings, market_colors, profit_colors, update_settings
 from core_stocks import load_listed, load_stock_names, stock_index
@@ -101,8 +101,6 @@ matplotlib.rcParams["font.family"] = ["Yu Gothic", "Meiryo", "MS Gothic", "sans-
 # 陽線・陰線の色。全体設定(settings.json)の色の決まりに従う(海外式: 上昇が緑、日本式: 上昇が赤)
 UP_COLOR, DOWN_COLOR = market_colors()
 RATE_LINE_COLOR = ACCENT  # 金利(利回り)の折れ線の色
-# 図形の色の候補。先頭が最初の色
-DRAW_COLORS = ["#2962ff", "#f23645", "#089981", "#ff9800", "#9c27b0", "#131722"]
 
 # 表示名 -> (pandas の期間、日付の書式)
 TIMEFRAMES = {
@@ -244,6 +242,7 @@ class ChartFrame(ttk.Frame):
         self.persist = persist
         self.saved_display = chart_defaults()  # 銘柄のファイルに書く表示(利用者が選んだもの)
         self.loaded_mtime: float | None = None  # 読み込んだときの、銘柄のファイルの更新時刻
+        self.loaded_drawings: list[dict] = []  # 最後に読み書きしたときの、ファイルの図形(自分の変更を見分けるため)
         self.pending = None   # 作図中の図形(確定した点だけを持つ)
         self.preview = None   # 作図中、マウス位置にある次の点
         self.selected = None  # 選択中の図形
@@ -1429,6 +1428,7 @@ class ChartFrame(ttk.Frame):
         """銘柄のファイルから、表示の設定と図形を読む。ファイルがなければ既定の表示・図形なし。"""
         data = load_chart(code)
         self.drawings_by_code[code] = parse_drawings(data.get("drawings") if data else None)
+        self.loaded_drawings = serialize_drawings(self.drawings_by_code[code])
         self.saved_display = valid_display(data.get("display") if data else None, chart_defaults())
         self._apply_display(self.saved_display)
         self.loaded_mtime = chart_mtime(code)
@@ -1438,6 +1438,7 @@ class ChartFrame(ttk.Frame):
 
         表示は既定と違う項目だけを書く(既定を変えたら、変えていない項目は新しい既定に従う)。
         図形がなく、表示も既定のままなら、ファイルを消す。
+        図形は、読み込んだ後に自分が変えた分だけを反映する(ブラウザ版などが同時に描いた図形を消さないため)。
         """
         if not self.persist or not self.code:
             return
@@ -1446,14 +1447,27 @@ class ChartFrame(ttk.Frame):
         drawings = self.drawings_by_code.get(self.code, [])
         for drawing in drawings:  # 実際の足が追いついた未来の点は、足の日付だけの点に直す
             drawing["points"] = [self.axis.settle(p) for p in drawing["points"]]
+        ours = serialize_drawings(drawings)
         try:
-            if not drawings and not display:
-                delete_chart(self.code)
-            else:
-                save_chart(self.code, display or None, serialize_drawings(drawings))
+            merged = update_chart(self.code, lambda theirs: merge_drawings(self.loaded_drawings, ours, theirs),
+                                  display or None)
         except OSError as e:
             self.info_var.set(f"チャートを保存できません: {e}")
+            return  # 読み込んだときの図形は変えない(次の保存で、今回の変更も反映される)
+        self.loaded_drawings = merged
         self.loaded_mtime = chart_mtime(self.code)
+        if merged != ours:
+            self._take_merged(drawings, ours, merged)
+
+    def _take_merged(self, drawings: list[dict], ours: list[dict], merged: list[dict]) -> None:
+        """ほかの画面の変更を合わせた図形を、画面に反映する。自分の図形はそのまま使う(選択を保つため)。"""
+        own = {}
+        for drawing, saved in zip(drawings, ours):
+            own.setdefault(drawing_id(saved), []).append(drawing)
+        drawings[:] = [own[key].pop() if own.get(key := drawing_id(saved)) else parse_drawing(saved) for saved in merged]
+        if not any(d is self.selected for d in drawings):
+            self.selected = None
+        self._render_drawings()
 
     def _reload_if_changed(self) -> None:
         """ほかのウィンドウが同じ銘柄のファイルを書き換えていたら、読み直して描き直す。"""

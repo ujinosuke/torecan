@@ -55,6 +55,10 @@ fundamentals.lock
 # 初期化したときに移した保存ファイル(git 管理外)
 backup/
 
+# ブラウザ版(fina_web.py)で図形を描く端末の鍵(git 管理外)
+web_key.json
+web_key.json.tmp
+
 # チャートの表示と図形(銘柄ごと。git 管理外)
 charts/
 

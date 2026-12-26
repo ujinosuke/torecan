@@ -23,6 +23,7 @@
   <header>
     <button id="back" type="button" aria-label="一覧に戻る">‹ 一覧</button>
     <div id="title"><h1 id="name"></h1><p id="quote"></p></div>
+    <button id="draw" type="button" aria-pressed="false">描く</button>
   </header>
   <nav id="tools" aria-label="チャートの表示">
     <span id="timeframes">
@@ -32,11 +33,33 @@
     <button type="button" id="rsi" aria-pressed="false">RSI</button>
     <button type="button" id="latest">最新へ</button>
   </nav>
+  <div id="draw-bar" hidden>
+    <select id="tool" aria-label="図形の種類"></select>
+    <div id="colors" role="group" aria-label="図形の色"></div>
+    <p id="draw-hint" role="status"></p>
+    <div id="draw-actions">
+      <button type="button" id="draw-done">完了</button>
+      <button type="button" id="draw-cancel">取り消し</button>
+      <button type="button" id="draw-text">文字を直す</button>
+      <button type="button" id="draw-delete">削除</button>
+    </div>
+  </div>
   <p id="info" aria-live="off"></p>
   <div id="chart"></div>
   <p id="chart-message" role="status">銘柄を選んでください。</p>
 </main>
+<dialog id="dialog" aria-labelledby="dialog-title">
+  <form method="dialog">
+    <h2 id="dialog-title"></h2>
+    <p id="dialog-note"></p>
+    <input id="dialog-code" inputmode="numeric" autocomplete="off" maxlength="6" aria-labelledby="dialog-title">
+    <textarea id="dialog-text" rows="4" maxlength="1000" aria-labelledby="dialog-title"></textarea>
+    <p id="dialog-error" role="alert"></p>
+    <div><button type="button" id="dialog-cancel">やめる</button><button type="submit" id="dialog-ok"></button></div>
+  </form>
+</dialog>
 <script src="lib/lightweight-charts.js"></script>
 <script src="app.js"></script>
+<script src="draw.js"></script>
 </body>
 </html>

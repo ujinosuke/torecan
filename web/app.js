@@ -3,24 +3,33 @@
 
 const $ = (id) => document.getElementById(id);
 const LC = LightweightCharts;
-const LINE_WIDTH = 1.4;   // 図形の線の太さ(gui_chart.py と同じ)
+const TIMEOUT = 15000;    // PC の返事を待つ時間(ミリ秒)
 const RATE_COLOR = "#2563EB";
 const NARROW = window.matchMedia("(max-width: 759px)");
 const FONT = getComputedStyle(document.body).fontFamily;
 
-const state = { chart: null, data: null, code: null, timeframe: "", bollinger: false, rsi: false, chartSeq: 0, listSeq: 0 };
+const state = { chart: null, data: null, code: null, timeframe: "", bollinger: false, rsi: false, chartSeq: 0, listSeq: 0, canDraw: false };
 
-async function get(path, params = {}) {
-  let response;
+async function request(path, options) {
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), TIMEOUT);
+  let response, data;
   try {
-    response = await fetch(`${path}?${new URLSearchParams(params)}`);
+    response = await fetch(path, { ...options, signal: abort.signal });
+    data = await response.json();
   } catch {
     throw new Error("PC につながりません。PC の電源と、fina_web.py が動いているかを確かめてください。");
+  } finally {
+    clearTimeout(timer);
   }
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error);
+  if (!response.ok) throw Object.assign(new Error(data.error), { status: response.status });
   return data;
 }
+
+const get = (path, params = {}) => request(`${path}?${new URLSearchParams(params)}`);
+const post = (path, body) => request(path, {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+});
 
 function element(tag, className, text) {
   const e = document.createElement(tag);
@@ -77,6 +86,7 @@ async function loadGroups() {
     const data = await get("api/groups");
     document.documentElement.style.setProperty("--up", data.up);
     document.documentElement.style.setProperty("--down", data.down);
+    state.canDraw = data.can_draw;
     const before = $("group").value || localStorage.getItem("group");
     $("group").replaceChildren(...data.groups.map((g) => new Option(`${g.name}(${g.count})`, g.name)));
     const chosen = data.groups.find((g) => g.name === before) ?? data.groups.find((g) => g.count) ?? data.groups[0];
@@ -84,123 +94,6 @@ async function loadGroups() {
     await loadList();
   } catch (e) {
     showList([], e.message);
-  }
-}
-
-// ---- 図形(PC で描いたもの。見るだけ) ----
-
-class Drawings {
-  constructor(chart, series, data) {
-    Object.assign(this, { chart, series, data });
-    const renderer = { draw: (target) => target.useMediaCoordinateSpace((scope) => this.draw(scope)) };
-    this.views = [{ zOrder: () => "top", renderer: () => renderer }];
-  }
-
-  paneViews() { return this.views; }
-
-  draw({ context: c, mediaSize }) {
-    for (const d of this.data.drawings) {
-      const at = ([i, price]) => [this.chart.timeScale().logicalToCoordinate(i), this.series.priceToCoordinate(price)];
-      const points = d.points.map(at);
-      if (points.some((p) => p[0] === null || p[1] === null)) continue;
-      c.save();
-      c.strokeStyle = c.fillStyle = d.color;
-      c.lineWidth = LINE_WIDTH;
-      c.font = `12px ${FONT}`;
-      this[d.type](c, points, d, mediaSize, at);
-      c.restore();
-    }
-  }
-
-  line(c, points, dash = [], width = c.lineWidth) {
-    c.save();
-    c.setLineDash(dash);
-    c.lineWidth = width;
-    c.beginPath();
-    points.forEach(([x, y], i) => (i ? c.lineTo(x, y) : c.moveTo(x, y)));
-    c.stroke();
-    c.restore();
-  }
-
-  fill(c, points, color, alpha) {
-    c.save();
-    c.fillStyle = color;
-    c.globalAlpha = alpha;
-    c.beginPath();
-    points.forEach(([x, y], i) => (i ? c.lineTo(x, y) : c.moveTo(x, y)));
-    c.fill();
-    c.restore();
-  }
-
-  box([x0, y0], [x1, y1]) { return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]; }
-
-  hline(c, [[, y]], d, size) { this.line(c, [[0, y], [size.width, y]]); }
-  vline(c, [[x]], d, size) { this.line(c, [[x, 0], [x, size.height]]); }
-  trend(c, points) { this.line(c, points); }
-
-  rect(c, [a, b], d) {
-    const box = this.box(a, b);
-    this.fill(c, box, d.color, 0.12);
-    this.line(c, [...box, box[0]]);
-  }
-
-  channel(c, points, d, size, at) {
-    const [base, parallel] = d.lines.map((line) => line.map(at));
-    this.fill(c, [...base, parallel[1], parallel[0]], d.color, 0.12);
-    this.line(c, base);
-    this.line(c, parallel);
-    this.line(c, [0, 1].map((k) => [(base[k][0] + parallel[k][0]) / 2, (base[k][1] + parallel[k][1]) / 2]), [4, 3], 0.8);
-  }
-
-  path(c, points) {
-    this.line(c, points);
-    const [[x0, y0], [x1, y1]] = points.slice(-2);
-    const angle = Math.atan2(y1 - y0, x1 - x0);
-    const wing = (turn) => [x1 - 10 * Math.cos(angle + turn), y1 - 10 * Math.sin(angle + turn)];
-    this.fill(c, [[x1, y1], wing(0.4), wing(-0.4)], c.fillStyle, 1);
-  }
-
-  fib(c, points, d, size) {
-    this.line(c, points, [4, 3], 0.8);
-    const left = Math.min(points[0][0], points[1][0]);
-    if (left > size.width) return;
-    c.textAlign = "right";
-    for (const level of d.levels) {
-      const y = this.series.priceToCoordinate(level.price);
-      this.line(c, [[left, y], [size.width, y]], [], 1);
-      c.fillText(level.label, size.width - 4, y - 3);
-    }
-  }
-
-  position(c, [entry, target, stop], d, size) {
-    const [up, down] = this.data.colors;
-    this.fill(c, this.box(entry, target), up, 0.2);
-    this.fill(c, this.box(entry, stop), down, 0.2);
-    c.strokeStyle = "#787b86";
-    this.line(c, [entry, [target[0], entry[1]]]);
-    const center = (entry[0] + target[0]) / 2;
-    const style = getComputedStyle(document.documentElement);
-    const rows = [[d.labels[0], entry[1] + 4, "#1F2937"],
-      [d.labels[1], target[1] + (target[1] <= entry[1] ? -5 : 13), style.getPropertyValue("--up")],
-      [d.labels[2], stop[1] + (stop[1] < entry[1] ? -5 : 13), style.getPropertyValue("--down")]];
-    c.textAlign = "center";
-    for (const [text, y, color] of rows) {
-      const width = c.measureText(text).width + 4;
-      // 箱が見えている間は、文字がチャートの端で切れないように寄せる
-      const visible = target[0] > 0 && entry[0] < size.width;
-      const x = visible ? Math.max(width / 2, Math.min(size.width - width / 2, center)) : center;
-      c.fillStyle = "rgba(255,255,255,0.75)";
-      c.fillRect(x - width / 2, y - 11, width, 14);
-      c.fillStyle = color;
-      c.fillText(text, x, y);
-    }
-  }
-
-  long(...args) { this.position(...args); }
-  short(...args) { this.position(...args); }
-
-  text(c, [[x, y]], d) {
-    d.text.split("\n").forEach((line, i) => c.fillText(line, x, y + 12 + i * 16));
   }
 }
 
@@ -249,7 +142,7 @@ function drawChart(keepView) {
   }
   for (const line of d.sma) addLine(line, 0, priceFormat);
   if (state.bollinger) for (const line of d.bollinger) addLine(line, 0, priceFormat);
-  main.attachPrimitive(new Drawings(chart, main, d));
+  Draw.attach(chart, main);
 
   let pane = 0;
   if (d.volume) {
@@ -314,7 +207,9 @@ async function loadChart(keepView = false) {
   try {
     const data = await get("api/chart", { code, timeframe: state.timeframe });
     if (seq !== state.chartSeq) return;
+    if (keepView && Draw.busy()) return; // 図形を動かしている・保存している間は、読み直さない
     if (state.timeframe === "") state.bollinger = data.bollinger_on; // 銘柄を開いたときは、PC で保存した表示に合わせる
+    if (!keepView) Draw.cancel(); // 足の番号が変わるので、描きかけの図形は取り消す
     state.data = data;
     state.timeframe = data.timeframe;
     document.title = `${data.name || data.display} - トレキャン`;
@@ -346,6 +241,7 @@ function openFromHash() {
   if (code === state.code && state.data) { loadChart(true); return; } // 同じ銘柄でも、PC での変更を読み直す
   state.code = code;
   state.timeframe = "";
+  Draw.close();
   markCurrent();
   loadChart();
 }
@@ -381,5 +277,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 document.body.classList.add("no-chart");
-loadGroups();
-openFromHash();
+document.addEventListener("DOMContentLoaded", () => { // draw.js も読み込んでから始める
+  loadGroups();
+  openFromHash();
+});

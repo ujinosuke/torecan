@@ -1,8 +1,9 @@
 """スマホ・Mac などのブラウザで、ウォッチリストとチャートを見る(PC を自分専用の Web サーバーにする)。試作。
 
 PC でこのプログラムを動かしている間、同じ Wi-Fi の端末や、Tailscale(VPN)でつないだ自分の端末のブラウザから見られる。
-株価データ・ウォッチリスト・図形は、PC のファイルをそのまま読む(端末には何も保存しない)。
-見るだけで、ウォッチリストや図形は変えない。株価の更新は、今までどおりホームの「データを更新」か自動取得で行う。
+株価データ・ウォッチリスト・図形は、PC のファイルをそのまま読む。
+図形は、登録した端末からだけ描ける(PC と同じ charts フォルダに保存する)。ほかのファイルは変えない。
+株価の更新は、今までどおりホームの「データを更新」か自動取得で行う。
 
 使い方:
     python fina_web.py                # 起動して、ブラウザで開くアドレスを表示する(終わるときは Ctrl+C)
@@ -12,9 +13,14 @@ PC でこのプログラムを動かしている間、同じ Wi-Fi の端末や�
 設定の手順と注意点は docs/web-setup.md を参照。
 
 つなげる相手:
-    パスワードはまだない。家の中のアドレス(192.168.x.x など)と Tailscale のアドレス以外からの接続は断る。
+    見るだけならパスワードはない。家の中のアドレス(192.168.x.x など)と Tailscale のアドレス以外からの接続は断る。
     同じ Wi-Fi にいる人は誰でも見られるので、保有一覧・資産は出さない。インターネットには公開しないこと。
     名前(Host)も確かめる(外のサイトが、ブラウザを通してこのサーバーの中身を読むのを防ぐ)。
+
+図形を描ける端末:
+    起動のたびに変わる 6 桁の番号を PC の画面に出す。端末で最初に「描く」を押したときにこの番号を入れると、
+    その端末を登録する(Cookie に鍵を入れる。サーバーを起動し直しても登録は残る)。
+    鍵は web_key.json に保存する(git 管理外)。このファイルを消して起動し直すと、全部の端末の登録が外れる。
 
 構成:
     画面        web/ フォルダ(HTML・CSS・JavaScript)。チャートは TradingView の Lightweight Charts(web/lib/)
@@ -22,17 +28,25 @@ PC でこのプログラムを動かしている間、同じ Wi-Fi の端末や�
                 /api/group        グループの銘柄と、最新の終値・前日比
                 /api/search       銘柄の検索
                 /api/chart        足・移動平均線・ボリンジャーバンド・出来高・RSI・保存した図形
+                /api/pair         端末の登録(POST)
+                /api/drawing      図形の追加・変更・削除(POST。登録した端末だけ)
     計算はすべて core_ のプログラムを使い、値は gui_chart.py と同じになる。
 """
 
 import argparse
 import functools
+import hmac
 import ipaddress
 import json
 import logging
+import math
+import secrets
 import socket
 import sys
+import tempfile
+import threading
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -40,7 +54,10 @@ from urllib.parse import parse_qs, urlsplit
 import pandas as pd
 
 import core_log
-from core_chartstore import channel_lines, fib_lines, load_chart, parse_drawings, risk_reward
+from core_chartstore import (
+    DRAW_COLORS, FIB_LEVELS, drawing_id, is_hex_color, load_chart, parse_drawing, parse_drawings, serialize_drawings,
+    update_chart,
+)
 from core_gather import LISTED_STOCKS_DIR, load_saved, price_path_for, resolve_code
 from core_indicators import BollingerBands, SMAEssential4, VolumeMA
 from core_markets import (
@@ -48,13 +65,20 @@ from core_markets import (
 )
 from core_monthly import load_monthly, monthly_bars, resample
 from core_oscillators import RSI
-from core_settings import APP_DIR, __version__, load_settings, market_colors, profit_colors
+from core_settings import APP_DIR, __version__, load_settings, market_colors, profit_colors, replace_file
 from core_stocks import load_listed, load_stock_names, search_stocks, stock_index
-from core_timeaxis import TIMEFRAME_RULES, TimeAxis
+from core_timeaxis import MAX_AHEAD, TIMEFRAME_RULES, TimeAxis
 from core_watchlist import FEATURED_LIST, featured_codes, load_groups, load_marks
 
 DEFAULT_PORT = 8765
 WEB_DIR = APP_DIR / "web"
+KEY_PATH = APP_DIR / "web_key.json"   # 登録した端末の Cookie に入れる鍵
+COOKIE = "torecan_key"
+COOKIE_SECONDS = 400 * 24 * 3600      # 登録を覚えておく期間(ブラウザの上限の約 400 日)
+PAIR_TRIES = 10                       # 登録の番号を続けて間違えられる回数(超えたら、起動し直すまで登録できない)
+MAX_BODY = 64 * 1024                  # 受け取るデータの大きさの上限(バイト)
+MAX_POINTS = 200                      # 図形 1 つの点の数の上限
+MAX_TEXT = 1000                       # メモの文字数の上限
 SEARCH_LIMIT = 30      # 検索で返す銘柄の数
 INITIAL_BARS = 120     # 最初に表示する足の本数(gui_chart と同じ)
 RIGHT_MARGIN = 4       # 開いたときの右端の余白(足の本数。gui_chart と同じ)
@@ -64,6 +88,7 @@ TAILSCALE = ipaddress.ip_network("100.64.0.0/10")  # Tailscale が端末に割�
 STATIC_FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/draw.js": ("draw.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/lib/lightweight-charts.js": ("lib/lightweight-charts.standalone.production.js", "text/javascript; charset=utf-8"),
 }
@@ -72,6 +97,14 @@ log = logging.getLogger("fina_web")
 
 class NotFound(Exception):
     """見つからない銘柄・グループなど(理由を画面に出す)。"""
+
+
+class BadRequest(Exception):
+    """使えない図形など(理由を画面に出す)。"""
+
+
+class Conflict(Exception):
+    """直そうとした図形が、ほかの画面で変わっていた(画面は読み直す)。"""
 
 
 # ---- 銘柄の名前と検索 ----
@@ -155,37 +188,31 @@ def _lines(indicator, bars: pd.DataFrame, digits: int) -> list[dict]:
             for column, style in indicator.lines.items()]
 
 
-def _drawing(code: str, drawing: dict, axis: TimeAxis) -> dict:
-    """図形 1 つを、点を (足の番号, 価格) に直した形にする。線の位置など、計算の要るものもここで済ませる。"""
-    xy = [(axis.position(p), p.price) for p in drawing["points"]]
-    kind = drawing["type"]
-    item = {"type": kind, "color": drawing["color"], "points": xy}
-    if kind == "channel":
-        item["lines"] = channel_lines(xy)
-    elif kind == "fib":
-        item["levels"] = [{"price": price, "label": f"{level * 100:g}%  {format_price(code, price)}"}
-                          for level, price in fib_lines(xy)]
-    elif kind in ("long", "short"):
-        entry, target, stop = (y for _, y in xy)
-        ratio = risk_reward(entry, target, stop)
-        item["labels"] = [
-            f"{'ロング' if kind == 'long' else 'ショート'} {format_price(code, entry)}"
-            + (f"  リスクリワード比 {ratio:.2f}" if ratio is not None else ""),
-            f"目標 {format_price(code, target)}  {format_change(code, target, entry)}",
-            f"損切り {format_price(code, stop)}  {format_change(code, stop, entry)}",
-        ]
-    elif kind == "text":
-        item["text"] = drawing["text"]
-    return item
+def _drawings(saved, axis: TimeAxis) -> list[dict]:
+    """図形を、点を (足の番号, 価格) に直した形にする。id は、直す・消すときに図形を指す名前。"""
+    drawings = parse_drawings(saved)
+    return [{"id": drawing_id(item), "type": d["type"], "color": d["color"], "text": d.get("text", ""),
+             "points": [(axis.position(p), p.price) for p in d["points"]]}
+            for d, item in zip(drawings, serialize_drawings(drawings))]
+
+
+def _bars(code: str, timeframe: str) -> tuple[pd.DataFrame, TimeAxis]:
+    """(表示する足, その横軸)。gui_chart.py と同じ作り方。"""
+    daily = load_saved(price_path_for(code)) if code else None
+    daily = daily.dropna() if daily is not None else None
+    if daily is None or daily.empty:
+        raise NotFound(f"{display_code(code)} の株価データがありません。PC の「データを更新」で取得してください。")
+    bars = resample(daily, TIMEFRAME_RULES[timeframe])
+    if timeframe == "月足":
+        bars = monthly_bars(code, bars, load_monthly(code))
+    return bars, TimeAxis(daily.index, bars.index, timeframe, is_crypto(code))
 
 
 def chart(text: str, timeframe: str = "") -> dict:
     """チャートの表示に使うデータ一式。timeframe が空なら、PC で保存した足の種類(なければ既定)で出す。"""
     code = resolve_code(text)
-    daily = load_saved(price_path_for(code)) if code else None
-    daily = daily.dropna() if daily is not None else None
-    if daily is None or daily.empty:
-        raise NotFound(f"{display_code(code) if code else text} の株価データがありません。PC の「データを更新」で取得してください。")
+    if not code:
+        raise NotFound("銘柄を選んでください。")
     settings = load_settings()
     saved = load_chart(code) or {}
     display = dict(settings.chart_defaults)
@@ -195,10 +222,7 @@ def chart(text: str, timeframe: str = "") -> dict:
         timeframe = display.get("timeframe")
         timeframe = timeframe if isinstance(timeframe, str) and timeframe in TIMEFRAME_RULES else "日足"
 
-    bars = resample(daily, TIMEFRAME_RULES[timeframe])
-    if timeframe == "月足":
-        bars = monthly_bars(code, bars, load_monthly(code))
-    axis = TimeAxis(daily.index, bars.index, timeframe, is_crypto(code))
+    bars, axis = _bars(code, timeframe)
     drawings = parse_drawings(saved.get("drawings"))
     points = [p for d in drawings if d["type"] != "hline" for p in d["points"]]
     left, right = axis.opening_view(points, INITIAL_BARS, len(bars) + RIGHT_MARGIN)
@@ -217,11 +241,110 @@ def chart(text: str, timeframe: str = "") -> dict:
         "bollinger": _lines(BollingerBands(), bars, line_digits),
         "rsi": {"lines": _lines(RSI(), bars, 2), "levels": RSI.levels},
         "volume": None,
-        "drawings": [_drawing(code, d, axis) for d in drawings],
+        "drawings": _drawings(saved.get("drawings"), axis),
+        "draw": {"colors": DRAW_COLORS, "color": settings.draw_color if is_hex_color(settings.draw_color) else DRAW_COLORS[0],
+                 "fib_levels": FIB_LEVELS, "max_index": axis.last + MAX_AHEAD},
     }
     if has_volume(code) and (bars["Volume"] > 0).any():
         result["volume"] = {"values": _values(bars["Volume"], 0), "ma": _lines(VolumeMA(), bars, 0)[0]}
     return result
+
+
+# ---- 図形の保存 ----
+
+def _new_drawing(data, axis: TimeAxis, old: dict | None) -> dict:
+    """端末から届いた図形(点は (足の番号, 価格))を、保存する形にする。使えない値は BadRequest。
+
+    old(直す前の図形)と同じ位置の点は、元の点のまま残す(週足で直しても、日足で置いた点の日付が変わらないように)。
+    """
+    try:
+        kind, color, text = data["type"], data["color"], data.get("text", "")
+        points = [(i, float(price)) for i, price in data["points"]]
+        if (len(points) > MAX_POINTS or not isinstance(text, str) or len(text) > MAX_TEXT
+                or any(type(i) is not int or not math.isfinite(price) for i, price in points)):
+            raise ValueError
+        before = old["points"] if old is not None else []
+        placed = []
+        for n, (i, price) in enumerate(points):
+            if n < len(before) and axis.position(before[n]) == i:
+                placed.append(before[n]._replace(price=price))
+            else:
+                placed.append(axis.point_at(i, price))
+        (item,) = serialize_drawings([{"type": kind, "color": color, "points": placed, "text": text}])
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+        raise BadRequest("この図形は保存できません。") from None
+    if parse_drawing(item) is None:
+        raise BadRequest("この図形は保存できません。")
+    return item
+
+
+def edit_drawing(request: dict) -> dict:
+    """図形を 1 つ、足す(add)・直す(replace)・消す(delete)。保存した後の全部の図形を返す。
+
+    ファイルを読み直して、頼まれた 1 つだけを変える(PC やほかの端末が描いた図形は、そのまま残る)。
+    """
+    code, timeframe, op = request.get("code"), request.get("timeframe"), request.get("op")
+    if not isinstance(code, str) or resolve_code(code) != code or timeframe not in list(TIMEFRAME_RULES):
+        raise BadRequest("銘柄か足の種類が正しくありません。")
+    bars, axis = _bars(code, timeframe)
+    if op != "delete" and request.get("first") != f"{bars.index[0]:%Y-%m-%d}":  # 足の番号がずれていないか
+        raise Conflict("株価データが新しくなったので、読み直しました。もう一度操作してください。")
+
+    new = []  # 保存した図形(消したときは空)
+
+    def change(saved: list[dict]) -> list[dict]:
+        if op == "add":
+            new.append(_new_drawing(request.get("drawing"), axis, None))
+            return saved + new
+        if op not in ("replace", "delete"):
+            raise BadRequest("操作が正しくありません。")
+        place = next((n for n, item in enumerate(saved) if drawing_id(item) == request.get("id")), None)
+        if place is None:
+            raise Conflict("この図形はほかの画面で変更されたので、読み直しました。")
+        if op == "replace":
+            new.append(_new_drawing(request.get("drawing"), axis, parse_drawing(saved[place])))
+        return saved[:place] + new + saved[place + 1:]
+
+    drawings = _drawings(update_chart(code, change), axis)
+    return {"drawings": drawings, "id": drawing_id(new[0]) if new else None}
+
+
+# ---- 端末の登録 ----
+
+class Devices:
+    """図形を描ける端末の登録。番号(起動のたびに変わる)を入れた端末に、鍵の Cookie を渡す。"""
+
+    def __init__(self, path: Path = KEY_PATH):
+        self.code = f"{secrets.randbelow(10 ** 6):06d}"
+        self.failures = 0
+        self.lock = threading.Lock()
+        try:
+            self.key = json.loads(path.read_text(encoding="utf-8"))["key"]
+            if not isinstance(self.key, str) or len(self.key) < 32:
+                raise ValueError
+        except (OSError, ValueError, KeyError, TypeError):
+            self.key = secrets.token_urlsafe(32)
+            temporary = path.with_name(path.name + ".tmp")
+            temporary.write_text(json.dumps({"key": self.key}), encoding="utf-8")
+            replace_file(temporary, path)
+
+    def allowed(self, cookie: str | None) -> bool:
+        try:
+            morsel = SimpleCookie(cookie or "").get(COOKIE)
+        except CookieError:
+            return False
+        return morsel is not None and hmac.compare_digest(morsel.value.encode(), self.key.encode())
+
+    def pair(self, code) -> bool:
+        """番号が合えば True。続けて間違えたら、起動し直すまで受け付けない(総当たりを防ぐ)。"""
+        with self.lock:
+            if self.failures >= PAIR_TRIES:
+                raise BadRequest("番号を何度も間違えたため、登録を止めました。PC で fina_web.py を起動し直してください。")
+            if isinstance(code, str) and hmac.compare_digest(code.strip().encode(), self.code.encode()):
+                self.failures = 0
+                return True
+            self.failures += 1
+            return False
 
 
 # ---- サーバー ----
@@ -269,16 +392,63 @@ def api(path: str, query: dict[str, str]):
 
 
 class Handler(BaseHTTPRequestHandler):
-    """GET だけに答える(ファイルを変える操作は受け付けない)。"""
+    """GET(見る)と、POST(端末の登録・図形の保存)に答える。"""
 
     server_version = "ToreCan"
     sys_version = ""
     timeout = 30  # つないだまま何も送ってこない相手を待つ秒数
 
+    def _refused(self) -> bool:
+        """つないではいけない相手なら断って True。"""
+        if allowed_client(self.client_address[0]) and allowed_host(self.headers.get("Host")):
+            return False
+        log.warning("断った接続: %s(Host: %r)", self.client_address[0], self.headers.get("Host"))
+        self.close_connection = True
+        self._json({"error": "この端末・アドレスからは開けません。"}, HTTPStatus.FORBIDDEN)
+        return True
+
+    def do_POST(self):  # noqa: N802
+        if self._refused():
+            return
+        origin = urlsplit(self.headers.get("Origin") or "")
+        length = self.headers.get("Content-Length") or ""
+        # ほかのサイトのページから送られたものは受け付けない(Origin はブラウザが付け、ページからは変えられない)
+        if (origin.netloc != self.headers.get("Host") or self.headers.get_content_type() != "application/json"
+                or not length.isdecimal() or int(length) > MAX_BODY):
+            self.close_connection = True
+            self._json({"error": "この操作は受け付けられません。"}, HTTPStatus.BAD_REQUEST)
+            return
+        path = urlsplit(self.path).path
+        devices = self.server.devices
+        try:
+            request = json.loads(self.rfile.read(int(length)))
+            if not isinstance(request, dict):
+                raise BadRequest("データの形が正しくありません。")
+            if path == "/api/pair":
+                if not devices.pair(request.get("code")):
+                    log.warning("端末の登録の番号が違います: %s", self.client_address[0])
+                    raise BadRequest("番号が違います。PC の画面に出ている 6 桁の番号を入れてください。")
+                log.info("端末を登録: %s", self.client_address[0])
+                self._json({"can_draw": True}, cookie=f"{COOKIE}={devices.key}; Max-Age={COOKIE_SECONDS}; Path=/; HttpOnly; SameSite=Strict")
+            elif path != "/api/drawing":
+                self._json({"error": "ページがありません。"}, HTTPStatus.NOT_FOUND)
+            elif not devices.allowed(self.headers.get("Cookie")):
+                self._json({"error": "この端末はまだ登録されていません。"}, HTTPStatus.UNAUTHORIZED)
+            else:
+                self._json(edit_drawing(request))
+        except (BadRequest, UnicodeDecodeError, json.JSONDecodeError) as e:
+            self._json({"error": str(e) if isinstance(e, BadRequest) else "データの形が正しくありません。"}, HTTPStatus.BAD_REQUEST)
+        except NotFound as e:
+            self._json({"error": str(e)}, HTTPStatus.NOT_FOUND)
+        except Conflict as e:
+            self._json({"error": str(e)}, HTTPStatus.CONFLICT)
+        except Exception:  # noqa: BLE001  ファイルに書けないなど
+            log.exception("%s の処理に失敗しました", path)
+            self._json({"error": "保存できませんでした。くわしくは PC の logs フォルダのログを見てください。"},
+                       HTTPStatus.INTERNAL_SERVER_ERROR)
+
     def do_GET(self):  # noqa: N802  名前は http.server の決まり
-        if not allowed_client(self.client_address[0]) or not allowed_host(self.headers.get("Host")):
-            log.warning("断った接続: %s(Host: %r)", self.client_address[0], self.headers.get("Host"))
-            self._json({"error": "この端末・アドレスからは開けません。"}, HTTPStatus.FORBIDDEN)
+        if self._refused():
             return
         url = urlsplit(self.path)
         if url.path in STATIC_FILES:
@@ -297,18 +467,22 @@ class Handler(BaseHTTPRequestHandler):
             if result is None:
                 self._json({"error": "ページがありません。"}, HTTPStatus.NOT_FOUND)
             else:
+                if url.path == "/api/groups":
+                    result["can_draw"] = self.server.devices.allowed(self.headers.get("Cookie"))
                 self._json(result)
 
-    def _json(self, data, status: HTTPStatus = HTTPStatus.OK) -> None:
+    def _json(self, data, status: HTTPStatus = HTTPStatus.OK, cookie: str | None = None) -> None:
         self._send(json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8"),
-                   "application/json; charset=utf-8", status)
+                   "application/json; charset=utf-8", status, cookie)
 
-    def _send(self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK) -> None:
+    def _send(self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK, cookie: str | None = None) -> None:
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-cache")
+            if cookie:
+                self.send_header("Set-Cookie", cookie)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Security-Policy",
@@ -326,6 +500,10 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     # Windows では True だと、同じポートで 2 つ目が起動できてしまう
     allow_reuse_address = sys.platform != "win32"
+
+    def __init__(self, address: tuple[str, int], devices: Devices):
+        super().__init__(address, Handler)
+        self.devices = devices
 
 
 def addresses() -> list[str]:
@@ -355,13 +533,37 @@ def _selftest() -> None:
         assert not allowed_host(host), host
     assert all((WEB_DIR / name).is_file() for name, _ in STATIC_FILES.values())
     assert api("/settings.json", {}) is None and "/../settings.json" not in STATIC_FILES
-    # 図形: 平行チャンネルの線と、未来の点の位置
+    # 図形: 未来の点の位置と、直したときに動かしていない点の日付が残ること
     index = pd.bdate_range("2026-01-05", periods=30)
-    axis = TimeAxis(index, index, "日足", False)
-    saved = [{"type": "channel", "color": "#2962ff", "points": [["2026-01-05", 100], ["2026-01-19", 110], ["2026-01-12", 120]]},
-             {"type": "trend", "color": "#2962ff", "points": [["2026-01-05", 100], [f"{index[-1]:%Y-%m-%d}", 130, 5, "日足"]]}]
-    channel, trend = (_drawing("7203", d, axis) for d in parse_drawings(saved))
-    assert channel["lines"][1][0] == (0, 115.0) and trend["points"][1] == (34, 130.0)
+    trend = {"type": "trend", "color": "#2962ff", "points": [["2026-01-07", 100.0], [f"{index[-1]:%Y-%m-%d}", 130.0, 5, "日足"]]}
+    daily = TimeAxis(index, index, "日足", False)
+    (shown,) = _drawings([trend], daily)
+    assert shown["points"] == [(2, 100.0), (34, 130.0)] and shown["id"] == drawing_id(trend)
+    assert _new_drawing({"type": "trend", "color": "#2962ff", "points": [[2, 100], [34, 130]]}, daily, None) == trend
+    weeks = resample(pd.DataFrame(1.0, index=index, columns=["Open", "High", "Low", "Close", "Volume"]), "W")
+    weekly = TimeAxis(index, weeks.index, "週足", False)
+    (shown,) = _drawings([trend], weekly)
+    moved = _new_drawing(shown | {"points": [shown["points"][0], (3, 120)]}, weekly, parse_drawing(trend))
+    assert moved["points"] == [["2026-01-07", 100.0], ["2026-01-26", 120.0]]
+    for points in ([[0, 1]], [[0, "x"], [1, 2]], [[0.5, 1], [1, 2]], [[0, float("nan")], [1, 2]], None):
+        try:
+            _new_drawing({"type": "trend", "color": "#2962ff", "points": points}, daily, None)
+        except BadRequest:
+            continue
+        raise AssertionError(points)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "web_key.json"
+        devices = Devices(path)
+        assert devices.pair(devices.code) and not devices.pair("x") and not devices.pair(None)
+        assert devices.allowed(f"a=b; {COOKIE}={devices.key}") and not devices.allowed(f"{COOKIE}=x") and not devices.allowed(None)
+        assert Devices(path).key == devices.key
+        devices.failures = PAIR_TRIES
+        try:
+            devices.pair(devices.code)
+        except BadRequest:
+            pass
+        else:
+            raise AssertionError("間違いが続いた後も登録できる")
     print("fina_web: セルフテスト OK")
 
 
@@ -376,7 +578,7 @@ def main(argv: list[str]) -> int:
         return 0
     core_log.setup("fina_web")
     try:
-        server = Server(("127.0.0.1" if args.local else "0.0.0.0", args.port), Handler)
+        server = Server(("127.0.0.1" if args.local else "0.0.0.0", args.port), Devices())
     except (OSError, OverflowError) as e:
         print(f"ポート {args.port} で起動できません(すでに起動しているか、ほかのプログラムが使っています): {e}")
         return 1
@@ -387,6 +589,7 @@ def main(argv: list[str]) -> int:
             place = "外出先(Tailscale)" if ipaddress.ip_address(address) in TAILSCALE else "同じ Wi-Fi の端末"
             print(f"  {place}  http://{address}:{args.port}/")
         print("同じ Wi-Fi にいる人は誰でも見られます。公共の Wi-Fi では使わないでください。")
+    print(f"図形を描く端末の登録番号  {server.devices.code}  (端末で最初に「描く」を押したときに入れます。人に教えないでください)")
     print("終わるときは Ctrl+C を押してください。")
     log.info("Web サーバーを起動(ポート %d%s)", args.port, "、この PC だけ" if args.local else "")
     try:

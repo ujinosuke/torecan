@@ -13,12 +13,19 @@
      "updated": "2026-11-18T22:10:00"}
 図形の点は [日付, 価格]。最新の足より右(未来)の点は [基準の足の日付, 価格, 何本先か, 足の種類](core_timeaxis.Point)。
 文字のメモ(text)は、内容を "text" の項目に入れる。
+PC のチャート(gui_chart.py)とブラウザ版(fina_web.py)が同じ銘柄に同時に描いても図形が消えないよう、図形の保存は
+update_chart() で「ファイルを読み直す → 変えた分だけを反映する(merge_drawings)→ 書く」を、ロックの中で行う。
 display がない・欠けている項目は、ToreCan の設定のチャートの既定を使う(確かめるのは gui_chart の側)。
 """
 
+import contextlib
 import json
 import math
+import os
 import re
+import threading
+import time
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
@@ -37,6 +44,12 @@ POINT_COUNTS = {"hline": 1, "vline": 1, "trend": 2, "rect": 2, "channel": 3, "pa
                 "fib": 2, "long": 3, "short": 3, "text": 1}
 MIN_PATH_POINTS = 2
 POSITION_KINDS = ("long", "short")  # 点は エントリー・目標・損切り の順。目標と損切りの横の位置(右端)は同じ
+# 図形の色の候補(チャートとブラウザ版で共通)。先頭が最初の色
+DRAW_COLORS = ("#2962ff", "#f23645", "#089981", "#ff9800", "#9c27b0", "#131722")
+LOCK_NAME = ".lock"   # 図形の保存のロックファイル(charts フォルダの中)
+LOCK_SECONDS = 3.0    # ロックを待つ秒数
+LOCK_STALE = 10.0     # これより古いロックファイルは、落ちて残ったものとみなす(秒)
+_thread_lock = threading.Lock()  # 同じプログラムの中のスレッドどうし(ブラウザ版は問い合わせごとに別のスレッド)
 FIB_LEVELS = (0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0)  # フィボナッチの割合。終点が 0、始点が 1
 
 
@@ -82,6 +95,102 @@ def save_chart(code: str, display: dict | None, drawings: list[dict]) -> None:
     with open(temporary, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=1)
     replace_file(temporary, path)
+
+
+@contextlib.contextmanager
+def _locked():
+    """図形の読み直しと保存の間、ほかのプログラムを待たせる。取れなければ OSError(呼び出し側で画面に出す)。"""
+    CHART_DIR.mkdir(exist_ok=True)
+    path = CHART_DIR / LOCK_NAME
+    with _thread_lock:
+        limit = time.monotonic() + LOCK_SECONDS
+        while True:
+            try:
+                os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                break
+            except (FileExistsError, PermissionError):  # Windows では、消している途中のファイルは PermissionError
+                with contextlib.suppress(OSError):
+                    if time.time() - path.stat().st_mtime > LOCK_STALE:
+                        path.unlink()
+                        continue
+            if time.monotonic() > limit:
+                raise OSError("ほかの画面が図形を保存中です。もう一度試してください。")
+            time.sleep(0.02)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                path.unlink()
+
+
+_KEEP = object()  # update_chart で、表示の設定をファイルのまま残す印
+
+
+def update_chart(code: str, change: Callable[[list[dict]], list[dict]], display=_KEEP) -> list[dict]:
+    """ファイルを読み直し、change(保存されている図形) の戻り値を保存する。保存した図形(JSON の形)を返す。
+
+    display を渡せば表示の設定も書き換える(None なら既定のまま = 書かない)。渡さなければファイルのまま残す。
+    図形も表示もなくなれば、ファイルを消す。読み書きできないときは OSError。change の例外はそのまま投げ、何も保存しない。
+    """
+    path = chart_path(code)
+    if path is None:
+        raise OSError(f"{code} の図形は保存できません。")
+    with _locked():
+        data = {}
+        try:  # load_chart と違い、読めないだけのときに「図形なし」とみなして上書きしない
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            data = saved if isinstance(saved, dict) else {}
+        except FileNotFoundError:
+            pass
+        except ValueError:  # 壊れたファイルは作り直す
+            pass
+        drawings = change(serialize_drawings(parse_drawings(data.get("drawings"))))
+        if display is _KEEP:
+            display = data["display"] if isinstance(data.get("display"), dict) else None
+        if drawings or display:
+            save_chart(code, display or None, drawings)
+        else:
+            delete_chart(code)
+    return drawings
+
+
+def drawing_id(saved: dict) -> str:
+    """図形(JSON の形)の中身から決まる名前。同じ中身の図形は同じ名前になる。"""
+    return json.dumps(saved, ensure_ascii=False, sort_keys=True)
+
+
+def merge_drawings(base: list[dict], ours: list[dict], theirs: list[dict]) -> list[dict]:
+    """自分の変更だけを、いま保存されている図形に反映する(どれも JSON の形)。
+
+    base: 最後に読み書きしたときの図形、ours: 自分の画面の図形、theirs: いまファイルにある図形。
+    base から消えたものを theirs から消し、ours で増えたものを足す(動かした図形は「消して足す」になる)。
+    両方で同じ図形を動かしたときは、両方の図形が残る(どちらかを黙って消さない)。
+    """
+    if theirs == base:
+        return ours
+    added = {}  # 図形の名前 -> 残っている数(同じ図形が複数あることもある)
+    for drawing in ours:
+        added[drawing_id(drawing)] = added.get(drawing_id(drawing), 0) + 1
+    removed = {}
+    for drawing in base:
+        key = drawing_id(drawing)
+        if added.get(key):
+            added[key] -= 1
+        else:
+            removed[key] = removed.get(key, 0) + 1
+    merged = []
+    for drawing in theirs:
+        key = drawing_id(drawing)
+        if removed.get(key):
+            removed[key] -= 1
+        else:
+            merged.append(drawing)
+    for drawing in reversed(ours):  # 同じ図形があれば、後から足した方を新しいものとみなす
+        key = drawing_id(drawing)
+        if added.get(key):
+            added[key] -= 1
+            merged.append(drawing)
+    return merged
 
 
 def is_hex_color(value) -> bool:
@@ -182,3 +291,43 @@ def migrate_drawings(drawings_by_code: dict) -> int:
         save_chart(code, None, drawings)
         count += 1
     return count
+
+
+def _selftest() -> None:
+    import tempfile
+
+    global CHART_DIR
+    a, b, c, d = ({"type": "hline", "color": "#2962ff", "points": [["2026-12-01", float(p)]]} for p in (1, 2, 3, 4))
+    assert merge_drawings([a, b], [a, b, c], [a, b]) == [a, b, c]           # ほかに変更なし
+    assert merge_drawings([a], [a, c], [a, d]) == [a, d, c]                 # 両方で追加
+    assert merge_drawings([a, b], [a], [a, b, d]) == [a, d]                 # 自分が消し、相手が足した
+    assert merge_drawings([a, b], [a, b, c], [a]) == [a, c]                 # 相手が消し、自分が足した
+    assert merge_drawings([a], [c], [d]) == [d, c]                          # 両方で動かした: 両方残る
+    assert merge_drawings([a, a], [a], [a, a, b]) == [a, b]                 # 同じ図形は 1 つだけ消す
+    original = CHART_DIR
+    with tempfile.TemporaryDirectory() as directory:
+        CHART_DIR = Path(directory) / "charts"
+        try:
+            assert update_chart("7203", lambda old: old + [a], {"timeframe": "週足"}) == [a]
+            assert update_chart("7203", lambda old: old + [b]) == [a, b]
+            assert load_chart("7203")["display"] == {"timeframe": "週足"}  # 表示は残る
+            update_chart("7203", lambda old: [], None)
+            assert not chart_path("7203").exists()
+            threads = [threading.Thread(target=update_chart, args=("7203", lambda old, p=p: old + [
+                {"type": "hline", "color": "#2962ff", "points": [["2026-12-01", float(p)]]}])) for p in range(20)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            assert len(load_chart("7203")["drawings"]) == 20  # 同時に足しても、1 つも消えない
+            lock = CHART_DIR / LOCK_NAME
+            lock.touch()
+            os.utime(lock, (0, 0))  # 落ちて残ったロック
+            assert len(update_chart("7203", lambda old: old[:1])) == 1 and not lock.exists()
+        finally:
+            CHART_DIR = original
+    print("core_chartstore: セルフテスト OK")
+
+
+if __name__ == "__main__":
+    _selftest()
