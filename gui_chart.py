@@ -87,7 +87,7 @@ from core_chartstore import (
 )
 from core_settings import app_title, load_settings, market_colors, profit_colors, update_settings
 from core_stocks import load_listed, load_stock_names, stock_index
-from core_timeaxis import TIMEFRAME_RULES, Point, TimeAxis
+from core_timeaxis import KEEP_BARS, TIMEFRAME_RULES, Point, TimeAxis
 from gui_help import attach as attach_help
 from gui_menu import SHOWING, MenuAction, popup_stock_menu
 from gui_widgets import StockSearchBox, ask_text
@@ -132,8 +132,6 @@ INITIAL_BARS = 120   # 最初に表示する足の本数
 MIN_BARS = 10        # 拡大したときの最小本数
 LEFT_MARGIN = 1      # 左端の余白(足の本数)
 RIGHT_MARGIN = 4     # 銘柄を開いたときの右端の余白(足の本数)
-DRAWING_MARGIN = 2   # 銘柄を開いたとき、未来の図形の右端の先に見せる余白(足の本数)
-KEEP_BARS = 20       # 未来の余白を見ているときも、直近のこの本数で縦軸を決める。開いたときに必ず見せる本数にも使う
 BODY_HALF_WIDTH = 0.35
 PICK_PIXELS = 6      # 図形をクリックで選ぶときの許容距離
 HANDLE_PIXELS = 9    # 選択中の図形の点の印をつかむときの許容距離
@@ -561,11 +559,8 @@ class ChartFrame(ttk.Frame):
         if self.bars is None:
             return
         self.price_scale = 1.0
-        count = len(self.bars)
-        furthest = max((self.axis.position(p) for d in self.drawings if d["type"] != "hline" for p in d["points"]),
-                       default=0)
-        right = max(count + RIGHT_MARGIN, furthest + DRAWING_MARGIN)
-        self._set_view(min(right - INITIAL_BARS, count - KEEP_BARS), right)
+        points = [p for d in self.drawings if d["type"] != "hline" for p in d["points"]]
+        self._set_view(*self.axis.opening_view(points, INITIAL_BARS, len(self.bars) + RIGHT_MARGIN))
 
     def _draw_all(self):
         self._draw_candles()

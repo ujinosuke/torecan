@@ -20,6 +20,7 @@
 """
 
 import sys
+from collections.abc import Iterable
 from typing import NamedTuple
 
 import numpy as np
@@ -27,6 +28,8 @@ import pandas as pd
 
 TIMEFRAME_RULES = {"日足": None, "週足": "W", "月足": "M"}  # 足の種類 -> pandas の期間
 MAX_AHEAD = 2600  # 未来の点を置ける本数の上限(日足で約 10 年)
+DRAWING_MARGIN = 2   # 未来の図形の右端の先に見せる余白(足の本数)
+KEEP_BARS = 20       # 図形が遠い未来にあっても、必ず見せる直近の足の本数
 _DAY = pd.Timedelta(days=1)
 
 
@@ -106,6 +109,15 @@ class TimeAxis:
             return i
         return self.index_of(date_at(index, i, TIMEFRAME_RULES[point.timeframe], self.every_day))
 
+    def opening_view(self, points: Iterable[Point], width: float, right: float) -> tuple[float, float]:
+        """開いたときの表示範囲(左端, 右端)。right は、未来に点がないときの右端。
+
+        未来に点(points)があれば、いちばん右の点が見えるところまで右へずらす。
+        点が遠くても直近の KEEP_BARS 本は見えるよう、足りなければ width より広げる。
+        """
+        right = max([right, *(self.position(p) + DRAWING_MARGIN for p in points if p.ahead)])
+        return min(right - width, len(self.bars) - KEEP_BARS - 1), right
+
     def settle(self, point: Point) -> Point:
         """実際の足が追いついた未来の点を、足の日付だけの点に直す。まだ未来の点はそのまま。"""
         if point.ahead:
@@ -159,6 +171,14 @@ def _selftest() -> None:
                             for other in TIMEFRAME_RULES:
                                 view = axis_of(count + later, other)
                                 assert view.position(point) == view.position(settled)
+    # 開いたときの表示範囲: 未来に点がなければそのまま、あれば右へずらし、遠ければ直近の足が残るところまで広げる
+    axis = TimeAxis(weekdays, weekdays, "日足", False)
+    count = len(weekdays)
+    assert axis.opening_view([axis.point_at(5, 1.0)], 120, count + 1) == (count - 119, count + 1)
+    for ahead in (30, 300):
+        lo, hi = axis.opening_view([axis.point_at(axis.last + ahead, 1.0)], 120, count + 1)
+        assert hi == axis.last + ahead + DRAWING_MARGIN
+        assert lo == (hi - 120 if ahead == 30 else count - KEEP_BARS - 1)
     print("core_timeaxis: すべての確認に通りました。")
 
 
