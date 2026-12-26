@@ -2,6 +2,7 @@
 :root {
   --background: #F4F6F8; --card: #FFFFFF; --accent: #2563EB; --accent-light: #DBEAFE;
   --text: #1F2937; --muted: #6B7280; --border: #E5E7EB; --field: #D1D5DB;
+  --heart: #E91E63; /* gui_thumbgrid.HEART_COLOR */
   --up: #2e7d32; --down: #d32f2f; /* 起動時に全体設定の色(日本式・海外式)で置き換える */
 }
 * { box-sizing: border-box; }
@@ -33,12 +34,38 @@ button[aria-pressed="true"] { background: var(--accent-light); border-color: var
 .up { color: var(--up); } .down { color: var(--down); }
 #list-message, #chart-message { margin: 0; padding: 24px 16px; color: var(--muted); }
 
+#modes { display: flex; }
+#modes button { flex: 1 1 auto; margin-left: -1px; padding: 0 8px; border-radius: 0; }
+#modes button:first-child { margin-left: 0; border-radius: 6px 0 0 6px; }
+#modes button:last-child { border-radius: 0 6px 6px 0; }
+#modes button[aria-pressed="true"] { z-index: 1; }
+
+/* サムネイル(一覧・マルチタイム)。チャートを開くまで、チャートの場所に出す */
+#grid-view { display: none; flex: 1; min-width: 0; overflow-y: auto; overscroll-behavior: contain; }
+body.grid:not(.show-chart) #grid-view { display: block; }
+body.grid:not(.show-chart) #chart-view { display: none; }
+#grid-message { margin: 0; padding: 24px 16px; color: var(--muted); }
+#grid { display: grid; grid-template-columns: repeat(var(--columns, 2), minmax(0, 1fr)); gap: 8px; padding: 8px; }
+#grid.multi { grid-template-columns: minmax(0, 1fr); }
+#grid a { position: relative; display: block; min-width: 0; padding: 4px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: inherit; text-decoration: none; }
+#grid .picture { position: relative; display: block; aspect-ratio: 640 / 378; }
+#grid.multi .picture { aspect-ratio: 1920 / 378; }
+#grid img { position: absolute; inset: 0; width: 100%; height: 100%; }
+#grid .note { position: absolute; inset: 0; display: grid; place-items: center; background: var(--background); color: var(--muted); font-size: 13px; text-align: center; }
+#grid .marks { position: absolute; top: 8px; left: 8px; display: flex; gap: 4px; }
+#grid .marks span { padding: 0 4px; border: 1px solid var(--border); background: var(--card); font-size: 14px; font-weight: bold; }
+#grid .heart { color: var(--heart); } #grid .marks .up { color: var(--mark-up); } #grid .marks .down { color: var(--mark-down); }
+#grid .name { display: block; margin-top: 4px; overflow: hidden; font-weight: bold; text-overflow: ellipsis; white-space: nowrap; }
+#grid .quote { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 8px; min-height: 27px; font-variant-numeric: tabular-nums; }
+#grid .quote strong { font-size: 19px; } #grid .flat { color: var(--muted); }
+
 #chart-view { display: flex; flex-direction: column; flex: 1; min-width: 0; background: var(--card); }
 #chart-view header { display: flex; align-items: center; gap: 12px; padding: 8px 12px 0; }
 #title { flex: 1; min-width: 0; }
 #name { margin: 0; overflow: hidden; font-size: 16px; text-overflow: ellipsis; white-space: nowrap; }
 #quote { margin: 0; font-variant-numeric: tabular-nums; }
-#back { display: none; }
+#back { display: none; flex: none; }
+body.grid #back { display: block; } /* サムネイルに戻る */
 #tools { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 12px; }
 #timeframes { display: flex; }
 #timeframes button { border-radius: 0; margin-left: -1px; }
@@ -76,7 +103,12 @@ body.no-chart #chart-view > :not(#chart-message):not(header), body.no-chart #tit
   #chart-view { display: none; }
   body.show-chart #list-view { display: none; }
   body.show-chart #chart-view { display: flex; }
-  #back { display: block; flex: none; }
+  #grid { grid-template-columns: repeat(var(--phone-columns, 2), minmax(0, 1fr)); }
+  body.grid:not(.show-chart, .searching) { flex-direction: column; }
+  body.grid:not(.searching) #list-view { flex: none; }
+  body.grid:not(.searching) #stocks, body.grid:not(.searching) #list-message { display: none; }
+  body.grid.searching #grid-view { display: none !important; }
+  #back { display: block; }
   #tools { gap: 5px; padding: 8px 10px; }
   #tools button { padding: 0 6px; font-size: 14px; }
   #draw-bar { display: flex; flex-wrap: wrap; }

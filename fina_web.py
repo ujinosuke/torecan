@@ -2,7 +2,8 @@
 
 PC でこのプログラムを動かしている間、同じ Wi-Fi の端末や、Tailscale(VPN)でつないだ自分の端末のブラウザから見られる。
 株価データ・ウォッチリスト・図形は、PC のファイルをそのまま読む。
-図形は、登録した端末からだけ描ける(PC と同じ charts フォルダに保存する)。ほかのファイルは変えない。
+図形は、登録した端末からだけ描ける(PC と同じ charts フォルダに保存する)。
+ほかに書くのは、サムネイルのキャッシュ(cache/thumbnails。PC と共通)とログだけ。
 株価の更新は、今までどおりホームの「データを更新」か自動取得で行う。
 
 使い方:
@@ -25,7 +26,8 @@ PC でこのプログラムを動かしている間、同じ Wi-Fi の端末や�
 構成:
     画面        web/ フォルダ(HTML・CSS・JavaScript)。チャートは TradingView の Lightweight Charts(web/lib/)
     データ      /api/groups       グループの名前
-                /api/group        グループの銘柄と、最新の終値・前日比
+                /api/group        グループの銘柄と、最新の終値・前日比(mode を付けると、印とサムネイルの版も)
+                /api/thumbnail    サムネイル(PNG)。PC のウォッチリストの「一覧」「マルチタイム」と同じ絵
                 /api/search       銘柄の検索
                 /api/chart        足・移動平均線・ボリンジャーバンド・出来高・RSI・保存した図形
                 /api/pair         端末の登録(POST)
@@ -45,6 +47,7 @@ import socket
 import sys
 import tempfile
 import threading
+from dataclasses import replace
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,14 +64,17 @@ from core_chartstore import (
 from core_gather import LISTED_STOCKS_DIR, load_saved, price_path_for, resolve_code
 from core_indicators import BollingerBands, SMAEssential4, VolumeMA
 from core_markets import (
-    display_code, format_change, format_price, has_volume, is_crypto, is_rate, price_digits,
+    display_code, format_change, format_price, has_volume, is_crypto, is_fx, is_rate, price_digits,
 )
 from core_monthly import load_monthly, monthly_bars, resample
 from core_oscillators import RSI
-from core_settings import APP_DIR, __version__, load_settings, market_colors, profit_colors, replace_file
+from core_settings import (
+    APP_DIR, Settings, __version__, load_settings, market_colors, profit_colors, replace_file,
+)
 from core_stocks import load_listed, load_stock_names, search_stocks, stock_index
+from core_thumbnails import USER_MULTI, USER_SINGLE, cached_path, current_style, make_thumbnail
 from core_timeaxis import MAX_AHEAD, TIMEFRAME_RULES, TimeAxis
-from core_watchlist import FEATURED_LIST, featured_codes, load_groups, load_marks
+from core_watchlist import FEATURED_LIST, FEATURED_MARKS, featured_codes, load_groups, load_marks
 
 DEFAULT_PORT = 8765
 WEB_DIR = APP_DIR / "web"
@@ -79,6 +85,7 @@ PAIR_TRIES = 10                       # 登録の番号を続けて間違えら�
 MAX_BODY = 64 * 1024                  # 受け取るデータの大きさの上限(バイト)
 MAX_POINTS = 200                      # 図形 1 つの点の数の上限
 MAX_TEXT = 1000                       # メモの文字数の上限
+THUMBNAIL_MODES = (USER_SINGLE, USER_MULTI)  # サムネイルの表示(一覧 / マルチタイム)
 SEARCH_LIMIT = 30      # 検索で返す銘柄の数
 INITIAL_BARS = 120     # 最初に表示する足の本数(gui_chart と同じ)
 RIGHT_MARGIN = 4       # 開いたときの右端の余白(足の本数。gui_chart と同じ)
@@ -167,11 +174,54 @@ def quote(code: str) -> dict:
     return row
 
 
-def group(name: str) -> list[dict]:
+def group(name: str, mode: str = "") -> list[dict]:
+    """グループの銘柄。mode(THUMBNAIL_MODES)を付けると、サムネイルのセルに出すものも入れる。"""
     codes = group_codes().get(name)
     if codes is None:
         raise NotFound(f"グループ「{name}」がありません。")
-    return [quote(code) for code in codes]
+    rows = [quote(code) for code in codes]
+    if mode in THUMBNAIL_MODES:
+        marks, settings = load_marks(), load_settings()
+        for row in rows:
+            code = row["code"]
+            row.update(label="利回り" if is_rate(code) else "レート" if is_fx(code) else "終値",
+                       marks=[m for m in FEATURED_MARKS if m in marks.get(code, ())],
+                       thumbnail=thumbnail_version(code, mode, settings))
+    return rows
+
+
+# ---- サムネイル ----
+
+_painting = threading.Lock()  # matplotlib は同時に描けないので、1 枚ずつ作る
+
+
+def thumbnail_version(code: str, mode: str, settings: Settings) -> str | None:
+    """今のサムネイルの版。株価・図形・表示の設定・色が変わると変わる。株価データがなければ None。"""
+    try:
+        path = cached_path(code, None, replace(current_style(settings), user_mode=mode), settings)
+    except (OSError, ValueError):
+        return None
+    return path.stem.rpartition("_")[2] if path is not None else None
+
+
+def thumbnail(code: str, mode: str) -> bytes:
+    """サムネイルの PNG。まだなければ作る(PC のウォッチリストと同じ絵で、キャッシュも共通)。"""
+    if mode not in THUMBNAIL_MODES or not code or resolve_code(code) != code:
+        raise NotFound("サムネイルがありません。")
+    settings = load_settings()
+    style = replace(current_style(settings), user_mode=mode)
+    for _ in range(3):  # 読む直前に、PC の画面が新しい絵に入れ替えて消すことがある
+        try:
+            path = cached_path(code, None, style, settings)
+            if path is not None and not path.exists():
+                with _painting:
+                    path = make_thumbnail(code, None, style, settings=settings)
+            if path is None:
+                break
+            return path.read_bytes()
+        except FileNotFoundError:
+            continue
+    raise NotFound("サムネイルがありません。")
 
 
 # ---- チャート ----
@@ -377,13 +427,17 @@ def allowed_host(host: str | None) -> bool:
 
 
 def api(path: str, query: dict[str, str]):
-    """データの問い合わせ 1 つ。知らないパスは None。"""
+    """データの問い合わせ 1 つ(サムネイルは PNG の bytes、ほかは JSON にする値)。知らないパスは None。"""
     if path == "/api/groups":
-        up, down = profit_colors(load_settings())
-        return {"version": __version__, "up": up, "down": down, "groups": [
+        settings = load_settings()
+        up, down = profit_colors(settings)
+        return {"version": __version__, "up": up, "down": down, "mark_colors": market_colors(settings),
+                "columns": settings.thumbnail_columns, "groups": [
             {"name": name, "count": len(codes)} for name, codes in group_codes().items()]}
     if path == "/api/group":
-        return group(query.get("name", ""))
+        return group(query.get("name", ""), query.get("mode", ""))
+    if path == "/api/thumbnail":
+        return thumbnail(query.get("code", ""), query.get("mode", ""))
     if path == "/api/search":
         return search(query.get("q", ""))
     if path == "/api/chart":
@@ -451,12 +505,13 @@ class Handler(BaseHTTPRequestHandler):
         if self._refused():
             return
         url = urlsplit(self.path)
+        query = {key: values[0] for key, values in parse_qs(url.query).items()}
         if url.path in STATIC_FILES:
             name, content_type = STATIC_FILES[url.path]
             self._send((WEB_DIR / name).read_bytes(), content_type)
             return
         try:
-            result = api(url.path, {key: values[0] for key, values in parse_qs(url.query).items()})
+            result = api(url.path, query)
         except NotFound as e:
             self._json({"error": str(e)}, HTTPStatus.NOT_FOUND)
         except Exception:  # noqa: BLE001  壊れたファイルなど。サーバーは止めず、くわしい内容はログに残す
@@ -466,6 +521,9 @@ class Handler(BaseHTTPRequestHandler):
         else:
             if result is None:
                 self._json({"error": "ページがありません。"}, HTTPStatus.NOT_FOUND)
+            elif isinstance(result, bytes):
+                # 版(v)が付いていれば、変わったときはアドレスも変わるので、ブラウザに覚えておいてもらう
+                self._send(result, "image/png", cache="private, max-age=2592000, immutable" if "v" in query else "no-cache")
             else:
                 if url.path == "/api/groups":
                     result["can_draw"] = self.server.devices.allowed(self.headers.get("Cookie"))
@@ -475,12 +533,13 @@ class Handler(BaseHTTPRequestHandler):
         self._send(json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8"),
                    "application/json; charset=utf-8", status, cookie)
 
-    def _send(self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK, cookie: str | None = None) -> None:
+    def _send(self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK, cookie: str | None = None,
+              cache: str = "no-cache") -> None:
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", cache)
             if cookie:
                 self.send_header("Set-Cookie", cookie)
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -533,6 +592,12 @@ def _selftest() -> None:
         assert not allowed_host(host), host
     assert all((WEB_DIR / name).is_file() for name, _ in STATIC_FILES.values())
     assert api("/settings.json", {}) is None and "/../settings.json" not in STATIC_FILES
+    for code, mode in (("../settings", USER_SINGLE), ("", USER_SINGLE), ("7203", ""), ("7203", "../single")):
+        try:
+            thumbnail(code, mode)
+        except NotFound:
+            continue
+        raise AssertionError((code, mode))
     # 図形: 未来の点の位置と、直したときに動かしていない点の日付が残ること
     index = pd.bdate_range("2026-01-05", periods=30)
     trend = {"type": "trend", "color": "#2962ff", "points": [["2026-01-07", 100.0], [f"{index[-1]:%Y-%m-%d}", 130.0, 5, "日足"]]}

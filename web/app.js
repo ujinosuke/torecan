@@ -8,7 +8,8 @@ const RATE_COLOR = "#2563EB";
 const NARROW = window.matchMedia("(max-width: 759px)");
 const FONT = getComputedStyle(document.body).fontFamily;
 
-const state = { chart: null, data: null, code: null, timeframe: "", bollinger: false, rsi: false, chartSeq: 0, listSeq: 0, canDraw: false };
+const state = { chart: null, data: null, code: null, timeframe: "", bollinger: false, rsi: false, chartSeq: 0, listSeq: 0, canDraw: false,
+  mode: "", grid: "" }; // mode: "" リスト / "single" 一覧 / "multi" マルチタイム、grid: 今並べているサムネイルの中身
 
 async function request(path, options) {
   const abort = new AbortController();
@@ -73,12 +74,81 @@ function markCurrent() {
 async function loadList() {
   const seq = ++state.listSeq; // 遅れて届いた前の問い合わせの結果で、上書きしないため
   const query = $("search").value.trim();
+  const group = $("group").value;
+  const mode = state.mode;
+  if (!query && !group) return; // グループの名前がまだ届いていない(loadGroups が後で読む)
+  document.body.classList.toggle("searching", Boolean(query)); // 探している間は、スマホでも結果をリストで出す
   try {
-    const rows = query ? await get("api/search", { q: query }) : await get("api/group", { name: $("group").value });
-    if (seq === state.listSeq) showList(rows, query ? "見つかりませんでした。" : "このグループには銘柄がありません。");
+    const rows = query ? await get("api/search", { q: query }) : await get("api/group", { name: group, mode });
+    if (seq !== state.listSeq) return;
+    const empty = "このグループには銘柄がありません。";
+    showList(rows, query ? "見つかりませんでした。" : empty);
+    if (!query && mode) showGrid(rows, group, mode, empty);
   } catch (e) {
-    if (seq === state.listSeq) showList([], e.message);
+    if (seq !== state.listSeq) return;
+    showList([], e.message);
+    if (!query && mode) showGrid([], group, mode, e.message);
   }
+}
+
+// ---- サムネイル(一覧・マルチタイム) ----
+
+const MARKS = { heart: ["♥", "ハート"], up: ["▲", "上げ"], down: ["▼", "下げ"] }; // gui_thumbgrid.py と同じ
+
+function thumbnailCell(row, mode) {
+  const cell = element("a");
+  cell.href = `#${encodeURIComponent(row.code)}`;
+  const picture = element("span", "picture");
+  const note = element("span", "note", row.thumbnail ? "チャートを作成中…" : "株価データがありません");
+  picture.append(note);
+  if (row.thumbnail) {
+    const image = element("img");
+    image.alt = "";
+    image.loading = "lazy"; // 見えるところから順に読む
+    image.addEventListener("load", () => note.remove());
+    image.addEventListener("error", () => {
+      image.remove();
+      note.textContent = "画像を読めませんでした";
+      state.grid = ""; // 次に読み直すときに、もう一度試す
+    });
+    image.src = `api/thumbnail?${new URLSearchParams({ code: row.code, mode, v: row.thumbnail })}`;
+    picture.append(image);
+  }
+  const marks = element("span", "marks");
+  marks.append(...row.marks.map((name) => {
+    const mark = element("span", name, MARKS[name][0]);
+    mark.setAttribute("role", "img");
+    mark.setAttribute("aria-label", MARKS[name][1]);
+    return mark;
+  }));
+  const title = element("span", "name", row.name ? `${row.name}(${row.display})` : row.display);
+  const quote = element("span", "quote", row.price === null ? "" : `${row.label} ${row.price}`);
+  quote.append(element("strong", directionClass(row.direction) || "flat", row.change));
+  cell.append(picture, marks, title, quote);
+  return cell;
+}
+
+function showGrid(rows, group, mode, emptyText) {
+  message("grid-message", rows.length ? "" : emptyText);
+  const now = JSON.stringify([group, mode, rows]);
+  if (now === state.grid) return; // 何も変わっていなければ、並べ直さない(スクロールの位置もそのまま)
+  const moved = !state.grid.startsWith(JSON.stringify([group, mode]).slice(0, -1)); // 別のグループ・表示なら先頭から
+  state.grid = now;
+  $("grid").classList.toggle("multi", mode === "multi");
+  $("grid").replaceChildren(...rows.map((row) => thumbnailCell(row, mode)));
+  if (moved) $("grid-view").scrollTop = 0;
+}
+
+function setMode(mode) {
+  state.mode = ["single", "multi"].includes(mode) ? mode : "";
+  document.body.classList.toggle("grid", Boolean(state.mode));
+  for (const b of $("modes").children) b.setAttribute("aria-pressed", String(b.dataset.mode === state.mode));
+}
+
+// PC の幅でチャートを開いているときに、グループか並べ方を選んだら、サムネイルに戻す
+function reloadList() {
+  if (state.mode && location.hash.length > 1) location.hash = ""; // openFromHash が読み直す
+  else loadList();
 }
 
 async function loadGroups() {
@@ -87,6 +157,10 @@ async function loadGroups() {
     document.documentElement.style.setProperty("--up", data.up);
     document.documentElement.style.setProperty("--down", data.down);
     state.canDraw = data.can_draw;
+    document.documentElement.style.setProperty("--mark-up", data.mark_colors[0]);
+    document.documentElement.style.setProperty("--mark-down", data.mark_colors[1]);
+    document.documentElement.style.setProperty("--columns", data.columns);
+    document.documentElement.style.setProperty("--phone-columns", Math.min(data.columns, 2)); // 3 列では小さすぎる
     const before = $("group").value || localStorage.getItem("group");
     $("group").replaceChildren(...data.groups.map((g) => new Option(`${g.name}(${g.count})`, g.name)));
     const chosen = data.groups.find((g) => g.name === before) ?? data.groups.find((g) => g.count) ?? data.groups[0];
@@ -94,6 +168,7 @@ async function loadGroups() {
     await loadList();
   } catch (e) {
     showList([], e.message);
+    if (state.mode) showGrid([], "", state.mode, e.message);
   }
 }
 
@@ -251,7 +326,14 @@ $("search").addEventListener("input", () => { clearTimeout(searchTimer); searchT
 $("group").addEventListener("change", () => {
   localStorage.setItem("group", $("group").value);
   $("search").value = "";
-  loadList();
+  reloadList();
+});
+$("modes").addEventListener("click", (e) => {
+  if (e.target.dataset.mode === undefined) return;
+  setMode(e.target.dataset.mode);
+  localStorage.setItem("mode", state.mode);
+  $("search").value = "";
+  reloadList();
 });
 $("back").addEventListener("click", () => { location.hash = ""; });
 $("timeframes").addEventListener("click", (e) => {
@@ -277,6 +359,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 document.body.classList.add("no-chart");
+setMode(localStorage.getItem("mode"));
 document.addEventListener("DOMContentLoaded", () => { // draw.js も読み込んでから始める
   loadGroups();
   openFromHash();

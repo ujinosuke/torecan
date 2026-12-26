@@ -15,13 +15,20 @@
   <header>
     <input id="search" type="search" placeholder="銘柄名・コードで探す" aria-label="銘柄を探す" autocomplete="off" enterkeyhint="search">
     <select id="group" aria-label="グループ"></select>
+    <div id="modes" role="group" aria-label="銘柄の並べ方">
+      <button type="button" data-mode="">リスト</button><button type="button" data-mode="single">一覧</button><button type="button" data-mode="multi">マルチタイム</button>
+    </div>
   </header>
   <p id="list-message" role="status" hidden></p>
   <ul id="stocks"></ul>
 </aside>
+<section id="grid-view" aria-label="サムネイル">
+  <p id="grid-message" role="status" hidden></p>
+  <div id="grid"></div>
+</section>
 <main id="chart-view">
   <header>
-    <button id="back" type="button" aria-label="一覧に戻る">‹ 一覧</button>
+    <button id="back" type="button" aria-label="銘柄の一覧に戻る">‹ 戻る</button>
     <div id="title"><h1 id="name"></h1><p id="quote"></p></div>
     <button id="draw" type="button" aria-pressed="false">描く</button>
   </header>

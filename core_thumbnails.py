@@ -63,7 +63,7 @@ from core_gather import price_path_for, load_last_row, load_saved
 from core_indicators import BollingerBands, SMAEssential4, VolumeMA
 from core_markets import has_volume, is_crypto, is_rate
 from core_monthly import monthly_bars, monthly_path_for, resample
-from core_settings import APP_DIR, Settings, current_settings, market_colors
+from core_settings import APP_DIR, Settings, current_settings, market_colors, replace_file
 from core_timeaxis import TIMEFRAME_RULES, TimeAxis
 
 THUMBNAIL_DIR = APP_DIR / "cache" / "thumbnails"
@@ -134,12 +134,14 @@ def _mtime_ns(path: Path | None) -> int:
         return 0
 
 
-def cached_path(code: str, signal_date: pd.Timestamp | None, style: ThumbnailStyle | None = None) -> Path | None:
+def cached_path(code: str, signal_date: pd.Timestamp | None, style: ThumbnailStyle | None = None,
+                settings: Settings | None = None) -> Path | None:
     """今のデータと描き方で使うファイルの場所(まだ作っていなくても返す)。データがない銘柄は None。
 
     株価ファイルの最後の足だけを読むので速い。
     ユーザー設定のサムネイル(style.user_mode)は、合図の日の代わりに u1・u3 の印を入れ、ハッシュにチャートの状態
     (表示の設定と図形)と月足のファイルの更新時刻も混ぜる(図形を描き直すと、別の名前になって作り直す)。
+    settings は、起動した後に変わった全体設定も使うとき(fina_web.py)に渡す。省くと、起動したときの設定。
     """
     csv_path = price_path_for(code)
     last = load_last_row(csv_path)
@@ -147,20 +149,20 @@ def cached_path(code: str, signal_date: pd.Timestamp | None, style: ThumbnailSty
         return None
     style = style or current_style()
     if style.user_mode:
-        stamp = f"{csv_path.stat().st_mtime_ns}|{_mtime_ns(monthly_path_for(code))}|{user_view(code).digest()}"
+        stamp = f"{csv_path.stat().st_mtime_ns}|{_mtime_ns(monthly_path_for(code))}|{user_view(code, settings).digest()}"
         digest = hashlib.sha1(f"{style.digest()}|{stamp}".encode()).hexdigest()[:10]
         return THUMBNAIL_DIR / f"{code}_{last.name:%Y%m%d}_{USER_MODES[style.user_mode]}_{digest}.png"
     return THUMBNAIL_DIR / _file_name(code, last.name, _day(signal_date), style, csv_path.stat().st_mtime_ns)
 
 
 def make_thumbnail(code: str, signal_date: pd.Timestamp | None, style: ThumbnailStyle | None = None,
-                   force: bool = False) -> Path | None:
+                   force: bool = False, settings: Settings | None = None) -> Path | None:
     """1 銘柄のサムネイルを作り、PNG の場所を返す。同じ条件のファイルがあれば作らずにそれを返す。
 
-    データがない銘柄は None。force なら、あっても作り直す。
+    データがない銘柄は None。force なら、あっても作り直す。settings は cached_path と同じ。
     """
     style = style or current_style()
-    path = cached_path(code, signal_date, style)
+    path = cached_path(code, signal_date, style, settings)
     if path is None:
         return None
     if path.exists() and not force:
@@ -169,14 +171,15 @@ def make_thumbnail(code: str, signal_date: pd.Timestamp | None, style: Thumbnail
     if daily is None or daily.dropna().empty:
         return None
     THUMBNAIL_DIR.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.stem + ".tmp.png")
+    # PC の画面とブラウザ版が同じ銘柄を同時に作っても混ざらないように、プロセスごとに別の名前にする
+    temporary = path.with_name(f"{path.stem}.{os.getpid()}.tmp")
     if style.user_mode:  # ユーザー設定(チャートの足の種類・表示・図形)
-        render_user(code, daily.dropna(), user_view(code), style, temporary)
+        render_user(code, daily.dropna(), user_view(code, settings), style, temporary)
     elif is_rate(code):  # 金利は折れ線(出来高の段・合図の印なし)。描き分けは core_markets のカテゴリで決める
         render_rate(daily.dropna(), style, temporary)
     else:
         render(daily.dropna(), _day(signal_date), style, temporary, with_volume=has_volume(code))
-    temporary.replace(path)
+    replace_file(temporary, path)
     _remove_old(code, keep=path)
     return path
 
