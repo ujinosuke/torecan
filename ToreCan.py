@@ -16,7 +16,8 @@
                     米国の銘柄一覧(U2612.csv など。core_listup_us.py)があれば、米国株・米国指数も一緒に更新し、
                     米国の最終日・銘柄数も出す(最終日は市場ごと。米国は東部時間で判定する)。
                     日米の国債の利回り(金利。core_rates.py)も一緒に更新し、米国・日本の最終日を出す。
-                    ウォッチリスト・保有一覧の銘柄を先に更新し(株価 → 会社指標)、残りはそのあと(core_update.py)。
+                    始める前の画面で、対象を「すべて」「ウォッチリスト・保有銘柄」から選ぶ。
+                    「すべて」は、ウォッチリスト・保有一覧の銘柄を先に更新し(株価 → 会社指標)、残りはそのあと(core_update.py)。
                     会社指標(決算など。core_fundamentals.py)は、古い・未取得の銘柄を 1 回に上限の数まで取る。
                     会社指標の保存の状態(保存済みの数・一番古い取得・失敗の数)も出す。
                     銘柄設定の「会社指標全取得」の進み具合・結果も、このカードに出す(中止もここ)。
@@ -490,7 +491,7 @@ class DataCard:
     # ---- データ更新 ----
 
     def start_gather(self) -> None:
-        """銘柄一覧の全銘柄を取得・更新する(別のスレッドで)。"""
+        """対象(すべて・ウォッチリストと保有銘柄だけ)を選んでもらい、取得・更新する(別のスレッドで)。"""
         if self.gathering:
             return
         try:  # 東証・米国・金利・FX・コモディティ・暗号通貨(一覧のない市場は飛ばす)
@@ -499,16 +500,13 @@ class DataCard:
             messagebox.showerror(APP_NAME, str(e), parent=self.card)
             return
         limit = load_settings().fundamentals_update_limit
-        if not messagebox.askyesno(
-            APP_NAME, f"{target}の株価を取得・更新します。\n"
-                      f"会社指標(決算など)も、古い・未取得の銘柄を取ります(ウォッチリスト・保有の銘柄と、"
-                      f"ほかに最大 {limit:,} 銘柄)。\n"
-                      "ウォッチリスト・保有の銘柄を先に更新します。数分〜十数分かかります(初回の株価は数十分)。"
-                      "始めますか?", parent=self.card,
-        ):
+        priority = core_update.priority_targets(codes)
+        chosen = ask_update_target(self.card, target, len(codes), len(priority), limit)
+        if chosen is None:
             return
+        priority_only = chosen == "priority"
         self._begin(fund_only=False)
-        self.progress.configure(maximum=len(codes), value=0)
+        self.progress.configure(maximum=len(priority if priority_only else codes), value=0)
         self.result_var.set("準備中…(ウォッチリスト・保有の銘柄を調べています)")
         self.priority_done = False
 
@@ -518,8 +516,10 @@ class DataCard:
         def work():
             try:
                 core_gather.STOCK_DATABASE_DIR.mkdir(parents=True, exist_ok=True)
-                result = core_update.run_update(codes, on_progress=progress, cancel=self.cancel,
-                                                on_priority_done=lambda: self.queue.put(("priority_done",)))
+                result = core_update.run_update(
+                    codes, on_progress=progress, cancel=self.cancel, priority_only=priority_only,
+                    # 残りの銘柄がないときは、「残りを更新しています」と出さない
+                    on_priority_done=None if priority_only else lambda: self.queue.put(("priority_done",)))
                 self.queue.put(("done", result))
             except core_gather.GatherCancelled:
                 self.queue.put(("cancelled",))
@@ -667,6 +667,54 @@ class DataCard:
             self.result_var.set(f"データ更新でエラーが起きました: {message[1]}")
         self.check_status()
         self.home.asset_card.refresh()
+
+
+def ask_update_target(parent: tk.Misc, target: str, total: int, priority: int, limit: int) -> str | None:
+    """「データを更新」の対象を選ぶ画面を出す。"all"(すべて)か "priority"(ウォッチリスト・保有銘柄)。取り消したら None。
+
+    target は「すべて」の内訳の説明、total・priority は株価を取る銘柄数、limit は残りの会社指標の上限。
+    """
+    window = tk.Toplevel(parent)
+    window.title("データを更新")
+    window.transient(parent.winfo_toplevel())
+    window.resizable(False, False)
+    frame = ttk.Frame(window, padding=PAD2)
+    frame.pack(fill="both", expand=True)
+    ttk.Label(frame, text="更新する銘柄を選んでください。", style="Heading.TLabel").pack(anchor="w")
+    var = tk.StringVar(value="all")
+    choices = [
+        ("all", f"すべて({total:,} 銘柄)", True,
+         f"{target}の株価を更新します。会社指標(決算など)も、古い・未取得の銘柄を取ります"
+         f"(ウォッチリスト・保有の銘柄と、ほかに最大 {limit:,} 銘柄)。"
+         "ウォッチリスト・保有の銘柄が先です。数分〜十数分かかります(初回の株価は数十分)。"),
+        ("priority", f"{core_update.PRIORITY_NAME}({priority:,} 銘柄)", priority > 0,
+         "ウォッチリストの全グループと保有一覧の銘柄だけ、株価と、古い・未取得の会社指標を更新します。"
+         "ほかの銘柄は古いままなので、「更新が必要」の表示は残ることがあります。" if priority else
+         "ウォッチリストと保有一覧に、更新できる銘柄がありません。"),
+    ]
+    first = None
+    for value, text, enabled, note in choices:
+        radio = ttk.Radiobutton(frame, text=text, value=value, variable=var, state="normal" if enabled else "disabled")
+        radio.pack(anchor="w", pady=(PAD2, 0))
+        first = first or radio
+        ttk.Label(frame, text=note, style="Muted.TLabel", wraplength=480, justify="left").pack(
+            anchor="w", padx=(PAD2 + PAD, 0))
+    result: list[str] = []
+
+    def accept(_event=None):
+        result.append(var.get())
+        window.destroy()
+
+    buttons = ttk.Frame(frame)
+    buttons.pack(fill="x", pady=(PAD2, 0))
+    ttk.Button(buttons, text="取消", command=window.destroy).pack(side="right")
+    ttk.Button(buttons, text="更新を始める", style="Accent.TButton", command=accept).pack(side="right", padx=(0, PAD))
+    window.bind("<Return>", accept)
+    window.bind("<Escape>", lambda e: window.destroy())
+    first.focus_set()
+    window.grab_set()
+    window.wait_window()
+    return result[0] if result else None
 
 
 def fund_all_summary(result: core_fundamentals.FetchResult, elapsed: float) -> str:

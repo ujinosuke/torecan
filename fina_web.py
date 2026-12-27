@@ -374,7 +374,7 @@ def edit_drawing(request: dict) -> dict:
 class Updater:
     """株価の更新を裏のスレッドで動かし、進み具合と結果を覚えておく(端末の画面を閉じても続く)。
 
-    中身はホームの「データを更新」と同じ core_update.run_update。gather.lock で、ホーム・自動取得と重ならない。
+    中身はホームの「データを更新」の「すべて」と同じ core_update.run_update。gather.lock で、ホーム・自動取得と重ならない。
     """
 
     def __init__(self):

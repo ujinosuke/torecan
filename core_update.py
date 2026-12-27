@@ -15,12 +15,14 @@
 株価のロック(gather.lock)は最初から最後まで持つ。会社指標は core_fundamentals の fundamentals.lock も持つ
 (コマンドラインの --all が動いていれば、会社指標は取らずに理由を返す)。
 会社指標がアクセス制限で止まったら、その回の会社指標(残りの分も)は取らない。株価の扱いは core_gather のまま。
+run_update の priority_only=True(ホームの「データを更新」で「ウォッチリスト・保有銘柄」を選んだとき)は、
+優先の銘柄だけを更新する(1・2 と、優先の銘柄の月足)。残りの株価・会社指標は取らない。
 中止すると、取り終えた分は保存したまま GatherCancelled を出す(次の更新で続きから取る)。
 
 段階(--stage。自動取得 pico_26121205_auto_fetch_setup.md は、夕方に jp、朝に us を動かす):
     jp    東証の株価 + 東証の会社指標
     us    米国株・米国指数・金利(日米)・FX・コモディティ・暗号通貨の株価 + 米国の会社指標
-    all   全部(ホームの「データを更新」と同じ)
+    all   全部(ホームの「データを更新」の「すべて」と同じ)
     どの段階も、ウォッチリスト・保有の銘柄が先(その段階に入る銘柄だけ)。会社指標の上限件数は段階ごとに数える。
 
 使い方:
@@ -74,6 +76,7 @@ from core_watchlist import load_groups
 PRICE_PRIORITY = "株価(ウォッチリスト・保有)"
 FUND_PRIORITY = "会社指標(ウォッチリスト・保有)"
 PRICE_REST = "株価(残り)"
+PRIORITY_NAME = "ウォッチリスト・保有銘柄"  # 優先の銘柄だけを更新するときの、画面とログに出す名前
 MONTHLY = "月足(20 年分)"
 FUND_REST = "会社指標(残り)"
 PRIME_PREFIX = "プライム"  # 銘柄一覧の「市場・商品区分」(プライム(内国株式)・プライム(外国株式))
@@ -111,6 +114,11 @@ def priority_codes() -> list[str]:
         pass
     codes += list(load_holdings())
     return list(dict.fromkeys(codes))
+
+
+def priority_targets(codes: list[str]) -> list[str]:
+    """codes のうち、優先の銘柄だけを更新するとき(priority_only)に株価を取る銘柄。"""
+    return split_codes(codes, priority_codes(), set())[0]
 
 
 def prime_codes() -> set[str]:
@@ -196,15 +204,20 @@ def fund_stocks(stage: str) -> list[str]:
 def run_update(codes: list[str], on_progress: Callable[[str, int, int], None] | None = None,
                cancel: threading.Event | None = None,
                on_priority_done: Callable[[], None] | None = None,
-               fund_stocks: list[str] | None = None, trigger: str = "手動", stage: str = "all") -> UpdateResult:
+               fund_stocks: list[str] | None = None, trigger: str = "手動", stage: str = "all",
+               priority_only: bool = False) -> UpdateResult:
     """株価と会社指標を、優先の銘柄から順に更新する(_run_update)。始まり・終わり・失敗をログに残す。
 
     trigger(手動・自動・コマンド)と stage は、ログに書くためだけに使う。
+    priority_only なら、codes のうち優先の銘柄(ウォッチリスト・保有)だけを更新する。
     """
-    name = f"データ更新({trigger}・{STAGES.get(stage, stage)})"
-    log.info("%sを開始: 株価 %s 銘柄", name, f"{len(codes):,}")
+    name = f"データ更新({trigger}・{PRIORITY_NAME if priority_only else STAGES.get(stage, stage)})"
+    if priority_only:
+        log.info("%sを開始", name)
+    else:
+        log.info("%sを開始: 株価 %s 銘柄", name, f"{len(codes):,}")
     try:
-        result = _run_update(codes, on_progress, cancel, on_priority_done, fund_stocks)
+        result = _run_update(codes, on_progress, cancel, on_priority_done, fund_stocks, priority_only)
     except GatherBusy as e:
         log.warning("%sは取得せず: %s", name, e)
         raise
@@ -235,12 +248,12 @@ def log_result(name: str, record: dict, result: UpdateResult) -> None:
 def _run_update(codes: list[str], on_progress: Callable[[str, int, int], None] | None = None,
                 cancel: threading.Event | None = None,
                 on_priority_done: Callable[[], None] | None = None,
-                fund_stocks: list[str] | None = None) -> UpdateResult:
+                fund_stocks: list[str] | None = None, priority_only: bool = False) -> UpdateResult:
     """株価と会社指標を、優先の銘柄から順に更新する(モジュールの説明の順番)。
 
     on_progress には (段階の名前, 処理済みの数, その段階の数) を渡す。優先の銘柄の株価と会社指標が終わったら
     on_priority_done を呼ぶ。別の画面で株価を更新中なら GatherBusy、中止されたら GatherCancelled を投げる。
-    fund_stocks は会社指標の対象の銘柄(省くと東証と米国の株式すべて)。
+    fund_stocks は会社指標の対象の銘柄(省くと東証と米国の株式すべて)。priority_only なら、残りの銘柄は取らない。
     """
     started = time.time()
     settings = load_settings()  # ホームで設定を変えていることがあるので、読み直す
@@ -279,7 +292,12 @@ def _run_update(codes: list[str], on_progress: Callable[[str, int, int], None] |
             prime = set()
         first, rest = split_codes(codes, priority_codes(), prime)
         result.priority = first
+        if priority_only:
+            codes, rest = first, []
         try:
+            if priority_only:  # 会社指標も、優先の銘柄だけを対象にする(残りは 0 銘柄になる)
+                stocks = core_fundamentals.listed_stock_codes() if fund_stocks is None else fund_stocks
+                fund_stocks = [c for c in stocks if c in set(first)]
             fund_first, fund_rest, remaining = fund_plan(
                 first, settings.fundamentals_refresh_days, settings.fundamentals_update_limit, fund_stocks)
         except (OSError, KeyError, ValueError) as e:  # 東証の銘柄一覧が読めない
@@ -533,6 +551,43 @@ def main(argv: list[str] | None = None) -> int:
     return run_stage(args.stage, trigger="自動" if args.auto else "コマンド")
 
 
+def _self_test_priority_only() -> None:
+    """「すべて」と「ウォッチリスト・保有銘柄」で、取る銘柄が変わることを確かめる(取得の関数を差し替える)。"""
+    from unittest import mock
+    asked = {}
+
+    def fake_gather(codes, **_):
+        asked.setdefault("prices", []).append(codes)
+        done = Gatherer()
+        done.results = {c: "[更新] 1 日分を追加" for c in codes}
+        return done
+
+    def fake_fetch(codes, **_):
+        asked.setdefault("funds", []).append(codes)
+        return FetchResult()
+
+    def fake_monthly(codes, *_, **__):
+        asked["monthly"] = codes
+        return core_monthly.MonthlyResult()
+
+    here = sys.modules[__name__]
+    codes, stocks = ["1301", "7203", "1305", "6758", "U_AAPL"], ["1301", "7203", "6758", "U_AAPL"]
+    with (mock.patch.multiple(here, gather=fake_gather, acquire_lock=lambda _: True, release_lock=lambda _: None,
+                              prime_codes=lambda: {"1301"}, priority_codes=lambda: ["6758", "9999", "7203"]),
+          mock.patch.object(core_monthly, "update_monthly", fake_monthly),
+          mock.patch.multiple(core_fundamentals, fetch_and_save=fake_fetch, listed_stock_codes=lambda: stocks,
+                              refresh_order=lambda codes, refresh_days: list(codes))):
+        assert priority_targets(codes) == ["6758", "7203"]
+        _run_update(codes)
+        assert asked == {"prices": [["6758", "7203"], ["1301", "1305", "U_AAPL"]],
+                         "funds": [["6758", "7203"], ["1301", "U_AAPL"]], "monthly": codes}, asked
+        asked.clear()
+        result = _run_update(codes, priority_only=True)
+        assert asked == {"prices": [["6758", "7203"]], "funds": [["6758", "7203"]],
+                         "monthly": ["6758", "7203"]}, asked
+        assert result.fund_planned == (2, 0) and result.fund_remaining == 0
+
+
 def _self_test() -> None:
     """銘柄の並べ方・結果の残し方を確かめる(通信しない)。python core_update.py --test"""
     import tempfile
@@ -540,6 +595,7 @@ def _self_test() -> None:
                               {"7203", "1301"})
     assert first == ["6758", "7203"], first            # 更新の対象にない 9999 は入れない
     assert rest == ["1301", "1305", "U_AAPL"], rest    # プライム(1301)が先
+    _self_test_priority_only()
     assert exit_code_of({"prices_failed": 0, "fund_failed": 0, "stopped": ""}) == EXIT_OK
     assert exit_code_of({"prices_failed": 2, "fund_failed": 0, "stopped": ""}) == EXIT_FAILED
     assert exit_code_of({"prices_failed": 2, "fund_failed": 1, "stopped": "アクセス制限"}) == EXIT_STOPPED
