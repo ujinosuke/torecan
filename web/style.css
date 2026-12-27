@@ -99,6 +99,11 @@ body.grid #back { display: block; } /* サムネイルに戻る */
 #dialog form > div, #update-dialog .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 #update-text { white-space: pre-line; overflow-wrap: anywhere; }
 #update-dialog { max-height: calc(100dvh - 32px); overflow-y: auto; }
+#update-target { margin: 0; padding: 0; border: 0; }
+#update-target legend { padding: 0; font-weight: bold; }
+#update-target label { display: flex; align-items: flex-start; gap: 8px; padding: 8px 0; cursor: pointer; }
+#update-target input { flex: none; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--accent); }
+#update-target small { display: block; color: var(--muted); font-size: 13px; }
 #update-dialog progress { width: 100%; accent-color: var(--accent); }
 #update-dialog summary { padding: 8px 0; cursor: pointer; }
 #update-dialog ul { max-height: 40dvh; margin: 0; padding: 0; overflow-y: auto; list-style: none; }

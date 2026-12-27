@@ -4,7 +4,8 @@ PC でこのプログラムを動かしている間、同じ Wi-Fi の端末や�
 株価データ・ウォッチリスト・図形は、PC のファイルをそのまま読む。
 図形は、登録した端末からだけ描ける(PC と同じ charts フォルダに保存する)。
 ほかに書くのは、株価の更新で取ったデータと、サムネイルのキャッシュ(cache/thumbnails。PC と共通)・ログだけ。
-株価の更新も、登録した端末から始められる(取るのは PC。ホームの「データを更新」と同じ core_update.run_update)。
+株価の更新も、登録した端末から始められる(取るのは PC。ホームの「データを更新」と同じ core_update.run_update。
+対象も同じく「すべて」「ウォッチリスト・保有銘柄」から選ぶ)。
 
 使い方:
     python fina_web.py                # 起動して、ブラウザで開くアドレスを表示する(終わるときは Ctrl+C)
@@ -374,15 +375,16 @@ def edit_drawing(request: dict) -> dict:
 class Updater:
     """株価の更新を裏のスレッドで動かし、進み具合と結果を覚えておく(端末の画面を閉じても続く)。
 
-    中身はホームの「データを更新」の「すべて」と同じ core_update.run_update。gather.lock で、ホーム・自動取得と重ならない。
+    中身はホームの「データを更新」と同じ core_update.run_update。gather.lock で、ホーム・自動取得と重ならない。
     """
 
     def __init__(self):
         self.lock = threading.Lock()  # 下の値を守る
         self.thread: threading.Thread | None = None
         self.cancel = threading.Event()
+        # target: 更新の対象。all(すべて)/ priority(ウォッチリスト・保有銘柄だけ)
         # state: idle(まだ動かしていない)/ running / done / cancelled / busy(別の画面で更新中だった)/ error
-        self.values = {"state": "idle", "stage": "", "done": 0, "total": 0, "priority_done": False, "text": "",
+        self.values = {"state": "idle", "target": "all", "stage": "", "done": 0, "total": 0, "priority_done": False, "text": "",
                        "failures": [], "started_at": None, "finished_at": None}
 
     def status(self) -> dict:
@@ -400,34 +402,38 @@ class Updater:
         with self.lock:
             self.values.update(values)
 
-    def start(self) -> None:
+    def start(self, target: str = "all") -> None:
         with self.lock:  # 続けて 2 回押されても、1 つしか動かさない(gather.lock は同じプロセスの中では防げない)
             if self.values["state"] == "running":
                 raise Conflict("すでに更新しています。")
             if lock_owner(GATHER_LOCK) is not None:
                 raise Conflict("PC のホームか自動取得が更新しています。終わってから始めてください。")
             self.cancel.clear()
-            self.values.update(state="running", stage="", done=0, total=0, priority_done=False, text="", failures=[],
-                               started_at=time.strftime("%Y-%m-%dT%H:%M:%S"), finished_at=None)
-            self.thread = threading.Thread(target=self._work, name="update", daemon=True)
+            self.values.update(state="running", target=target, stage="", done=0, total=0, priority_done=False,
+                               text="", failures=[], started_at=time.strftime("%Y-%m-%dT%H:%M:%S"), finished_at=None)
+            self.thread = threading.Thread(target=self._work, args=(target == "priority",), name="update", daemon=True)
             self.thread.start()
 
-    def _work(self) -> None:
+    def _work(self, priority_only: bool) -> None:
         failures = []
         try:
             with core_update.keep_awake():  # 更新が終わるまで、PC をスリープさせない
                 codes, _ = core_update.stage_codes("all")
+                if priority_only and not core_update.priority_targets(codes):
+                    raise NotFound("ウォッチリストと保有一覧に、更新できる銘柄がありません。")
                 STOCK_DATABASE_DIR.mkdir(parents=True, exist_ok=True)
                 result = core_update.run_update(
                     codes, on_progress=lambda stage, done, total: self._set(stage=stage, done=done, total=total),
-                    cancel=self.cancel, on_priority_done=lambda: self._set(priority_done=True), trigger="ブラウザ")
+                    cancel=self.cancel, trigger="ブラウザ", priority_only=priority_only,
+                    # 残りの銘柄がないときは、途中の「ウォッチリスト・保有の更新完了」を出さない
+                    on_priority_done=None if priority_only else lambda: self._set(priority_done=True))
             state, text = "done", core_update.result_text(result)
             failures = self._failures(result.prices)
         except GatherCancelled:
             state, text = "cancelled", "中止しました(取得済みの銘柄は保存されています)。"
         except GatherBusy as e:  # 始めるのと同時に、ホームか自動取得が始めた
             state, text = "busy", str(e)
-        except FileNotFoundError as e:  # 銘柄一覧がない
+        except (FileNotFoundError, NotFound) as e:  # 銘柄一覧がない・更新する銘柄がない
             state, text = "error", str(e)
         except Exception as e:  # noqa: BLE001  通信の失敗など。サーバーは止めず、画面に出す
             log.exception("株価の更新でエラー")
@@ -455,9 +461,12 @@ class Updater:
 
 
 def change_update(updater: Updater, request: dict) -> dict:
-    """株価の更新を始める(start)・中止する(cancel)。"""
+    """株価の更新を始める(start。target は all か priority で、省くと all)・中止する(cancel)。"""
     if request.get("op") == "start":
-        updater.start()
+        target = request.get("target", "all")
+        if target not in ("all", "priority"):
+            raise BadRequest("更新の対象が正しくありません。")
+        updater.start(target)
     elif request.get("op") == "cancel":
         updater.stop()
     else:
@@ -693,12 +702,15 @@ def addresses() -> list[str]:
 
 def _selftest_update() -> None:
     """株価の更新(通信はしない。取得の関数を差し替えて、進み具合・結果・中止・二重の開始を確かめる)。"""
-    real = core_update.run_update, core_update.stage_codes, STOCK_DATABASE_DIR
+    real = core_update.run_update, core_update.stage_codes, STOCK_DATABASE_DIR, core_update.priority_targets
     go = threading.Event()
+    asked = []  # 届いた priority_only
 
-    def fake(codes, on_progress, cancel, on_priority_done, trigger):
+    def fake(codes, on_progress, cancel, on_priority_done, trigger, priority_only):
+        asked.append(priority_only)
         on_progress("株価(残り)", 1, 2)
-        on_priority_done()
+        if on_priority_done is not None:
+            on_priority_done()
         go.wait(10)
         if cancel.is_set():
             raise GatherCancelled()
@@ -730,9 +742,22 @@ def _selftest_update() -> None:
                 assert status["state"] == ("cancelled" if cancelled else "done"), status
                 assert status["finished_at"] and status["priority_done"] and status["done"] == 1
                 assert [f["reason"] for f in status["failures"]] == ([] if cancelled else ["データを取得できません"])
-            core_update.stage_codes = real[1]
+            for priority, state in ((["1301"], "done"), ([], "error")):  # 対象を選ぶ。銘柄がなければ始めない
+                core_update.priority_targets = lambda codes, priority=priority: priority
+                change_update(updater, {"op": "start", "target": "priority"})
+                updater.thread.join(10)
+                status = updater.status()
+                assert (status["state"], status["target"], status["priority_done"]) == (state, "priority", False), status
+            assert asked == [False, False, True], asked
+            try:
+                change_update(updater, {"op": "start", "target": "x"})
+            except BadRequest:
+                pass
+            else:
+                raise AssertionError("知らない対象で始められる")
     finally:
-        core_update.run_update, core_update.stage_codes, globals()["STOCK_DATABASE_DIR"] = real
+        (core_update.run_update, core_update.stage_codes, globals()["STOCK_DATABASE_DIR"],
+         core_update.priority_targets) = real
 
 
 def _selftest() -> None:

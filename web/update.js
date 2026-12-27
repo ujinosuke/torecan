@@ -12,15 +12,15 @@ const Update = (() => {
 
   function describe(u) {
     if (u.state === "running") {
-      const head = u.priority_done ? "✓ ウォッチリスト・保有の更新完了\n" : "";
+      const target = u.target === "priority" ? "対象: ウォッチリスト・保有銘柄\n" : "";
+      const head = u.priority_done ? "✓ ウォッチリスト・保有の更新完了\n" : target;
       if (u.cancelling) return `${head}中止しています(株価は今の 100 銘柄、会社指標は今の銘柄が終わったら止まります)…`;
-      if (!u.stage) return "準備中…";
+      if (!u.stage) return `${head}準備中…`;
       return `${head}${u.stage} 取得中… ${number(u.done, 0)} / ${number(u.total, 0)} 銘柄\n\nこの画面を閉じても、更新は続きます。`;
     }
     if (u.other) return "PC のホームか自動取得が、株価を更新しています。終わると、この画面の株価も新しくなります。";
     if (u.state === "idle") {
-      return "PC のホームの「データを更新」の「すべて」と同じ内容を、PC が取得します(全市場の株価と、古い・未取得の会社指標)。"
-        + "ウォッチリスト・保有の銘柄が先です。数分〜十数分かかります(初回の株価は数十分)。";
+      return "PC のホームの「データを更新」と同じ内容を、PC が取得します。";
     }
     return `${time(u.finished_at)}\n${u.text}`;
   }
@@ -32,6 +32,8 @@ const Update = (() => {
     $("update").textContent = active(u) ? "更新中" : "更新";
     if (!u) return;
     $("update-text").textContent = describe(u);
+    $("update-target").hidden = active(u); // 始める前だけ選べる
+    $("update-target").disabled = asking;
     $("update-progress").hidden = !running;
     if (!u.total) $("update-progress").removeAttribute("value"); // 数がまだ分からない
     else $("update-progress").value = u.done / u.total;
@@ -88,9 +90,10 @@ const Update = (() => {
     asking = true;
     $("update-error").textContent = "";
     show();
+    const target = document.querySelector('input[name="update-target"]:checked').value;
     let error = null;
     try {
-      accept(await post("api/update", { op }));
+      accept(await post("api/update", op === "start" ? { op, target } : { op }));
     } catch (e) {
       error = e;
     }

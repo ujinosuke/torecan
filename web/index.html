@@ -71,6 +71,11 @@
 <dialog id="update-dialog" aria-labelledby="update-title">
   <h2 id="update-title">株価の更新</h2>
   <p id="update-text" role="status"></p>
+  <fieldset id="update-target" hidden>
+    <legend>更新する銘柄</legend>
+    <label><input type="radio" name="update-target" value="all" checked><span>すべて<small>全市場の株価と、古い・未取得の会社指標。ウォッチリスト・保有の銘柄が先です。数分〜十数分かかります(初回の株価は数十分)。</small></span></label>
+    <label><input type="radio" name="update-target" value="priority"><span>ウォッチリスト・保有銘柄<small>この銘柄だけ、株価と、古い・未取得の会社指標を更新します。</small></span></label>
+  </fieldset>
   <progress id="update-progress" max="1" value="0" aria-label="進み具合" hidden></progress>
   <details id="update-failures" hidden><summary></summary><ul></ul></details>
   <details id="update-auto" hidden><summary>自動取得の直近の結果</summary><div></div></details>
