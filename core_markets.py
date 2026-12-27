@@ -166,25 +166,28 @@ class Market:
     kind: str = "stock"  # "stock"(株価)・"rate"(金利。折れ線、単位は %)・"fx"(為替)・"commodity"(商品先物)・"crypto"(暗号通貨)
     lag_days: int = 0   # 公表が遅れる営業日数(データが最新かの判定で、その分だけ前の日まであればよい)
     weekends: bool = False  # 週末も取引する(暗号通貨)。データが最新かの判定で週末を飛ばさない
+    holidays: str = ""      # 休場日の表("jp"・"us"・"fx"。空は休場日なし。core_holidays)。データが最新かの判定で飛ばす
     volume: bool = True     # 出来高を出すか(チャート・サムネイルの出来高の段。金利・FX・暗号通貨は出さない)
     start: str | None = None  # 取得の開始日(None は core_gather.START_DATE = 2016-01-01)
     bars_per_year: int = 250  # 1 年の足の数(銘柄比較のボラティリティの年率換算。暗号通貨は 365)
 
 
-JP = Market("jp", "東証", "", "T", "JPY", ZoneInfo("Asia/Tokyo"), 16)
+JP = Market("jp", "東証", "", "T", "JPY", ZoneInfo("Asia/Tokyo"), 16, holidays="jp")
 # 米国は 16 時(東部時間)に引ける。少し余裕をみて 17 時から当日の足を保存する
-US = Market("us", "米国", US_PREFIX, "U", "USD", ZoneInfo("America/New_York"), 17)
+US = Market("us", "米国", US_PREFIX, "U", "USD", ZoneInfo("America/New_York"), 17, holidays="us")
 # 米国債の利回り(yfinance)。米国株と同じ時刻で判定する
-RATE_US = Market("rate_us", "米国金利", "R_US", "", "", ZoneInfo("America/New_York"), 17, kind="rate", volume=False)
+RATE_US = Market("rate_us", "米国金利", "R_US", "", "", ZoneInfo("America/New_York"), 17, kind="rate", volume=False,
+                 holidays="us")
 # 日本国債の利回り(財務省)。公表は翌営業日になることが多いので、1 営業日の遅れを見込む
 RATE_JP = Market("rate_jp", "日本金利", "R_JP", "", "", ZoneInfo("Asia/Tokyo"), 18, kind="rate", lag_days=1,
-                 volume=False)
+                 volume=False, holidays="jp")
 # FX。Yahoo の FX の日足はロンドンの日付で区切る(月曜〜金曜。週末の足はない)。その日が終わるまで(日付が変わるまで)は
 # 未確定とみなすので、ready_hour は 24(当日の足は保存しない。データが最新かは前の平日まであればよい)
-FX = Market("fx", "FX", FX_PREFIX, "F", "", ZoneInfo("Europe/London"), 24, kind="fx", volume=False)
+FX = Market("fx", "FX", FX_PREFIX, "F", "", ZoneInfo("Europe/London"), 24, kind="fx", volume=False,
+            holidays="fx")
 # コモディティ(CME などの先物)。米国株と同じく、東部時間の 17 時から当日の足を保存する。週末の足はない
 COMMODITY = Market("commodity", "コモディティ", COMMODITY_PREFIX, "", "USD", ZoneInfo("America/New_York"), 17,
-                   kind="commodity")
+                   kind="commodity", holidays="us")
 # 暗号通貨。24 時間 365 日取引で、日足は UTC の日付で区切る(日本時間の 9 時に日が変わる)。UTC の当日の足は保存しない。
 # 始まりはコインごとに違う(BTC は 2014 年)ので、ある分だけ取る
 CRYPTO = Market("crypto", "暗号通貨", CRYPTO_PREFIX, "K", "", ZoneInfo("UTC"), 24, kind="crypto",

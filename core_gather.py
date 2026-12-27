@@ -44,7 +44,7 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -58,6 +58,7 @@ try:  # 古い yfinance(0.2 系)は、取得できなかった銘柄のエラー
 except ImportError:
     yf_shared = None
 
+from core_holidays import is_holiday
 from core_markets import (
     COMMODITY, CRYPTO, FX, JP, RATE_JP, RATE_MARKETS, SYNTHETICS, US, Market, code_of_file, price_file_name, price_pattern, display_code,
     is_synthetic, market_codes, market_of, parse_code, session_of, yahoo_ticker,
@@ -529,21 +530,25 @@ class DataStatus:
 
 
 def expected_last_day(now: datetime | None = None, market: Market = JP) -> str:
-    """データがそろっているはずの最終日。取引所の時刻で ready_hour 時より前なら前の平日まで。
+    """データがそろっているはずの最終日。取引所の時刻で ready_hour 時より前なら前の営業日まで。
 
-    祝日は考えない(祝日の翌日などは「更新が必要」と出ることがあるが、更新しても「更新分なし」になるだけ)。
+    土日と、市場ごとの休場日(Market.holidays。core_holidays)を飛ばす。臨時の休場は考えない。
     週末も取引する市場(暗号通貨)は、週末も飛ばさない(UTC の前の日まであれば最新)。
     """
     now = (now or datetime.now(market.timezone)).astimezone(market.timezone)
     day = now.date() - timedelta(days=1 if now.hour < market.ready_hour else 0)
     if market.weekends:
         return day.isoformat()
-    while day.weekday() >= 5:
-        day -= timedelta(days=1)
-    for _ in range(market.lag_days):  # 公表の遅れ(日本国債の利回りは翌営業日に出ることが多い)
-        day -= timedelta(days=1)
-        while day.weekday() >= 5:
+
+    def last_open(day: date) -> date:
+        """その日か、それより前の最後の営業日。"""
+        while day.weekday() >= 5 or is_holiday(market.holidays, day):
             day -= timedelta(days=1)
+        return day
+
+    day = last_open(day)
+    for _ in range(market.lag_days):  # 公表の遅れ(日本国債の利回りは翌営業日に出ることが多い)
+        day = last_open(day - timedelta(days=1))
     return day.isoformat()
 
 
