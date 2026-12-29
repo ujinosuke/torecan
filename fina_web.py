@@ -24,6 +24,11 @@ PC でこのプログラムを動かしている間、同じ Wi-Fi の端末や�
     その端末を登録する(Cookie に鍵を入れる。サーバーを起動し直しても登録は残る)。
     鍵は web_key.json に保存する(git 管理外)。このファイルを消して起動し直すと、全部の端末の登録が外れる。
 
+切断と再開の記録:
+    PC の画面と logs フォルダのログに、切断(Disconnected)と再開(Resumed)を 1 行ずつ英語で出す(Connections)。
+    出すのは、端末との接続が途中で切れたとき・その端末がまた開いたとき・PC がスリープから戻ったとき。
+    ブラウザは用があるときだけつなぐので、スマホの画面を閉じただけでは、ふつう何も出ない。
+
 構成:
     画面        web/ フォルダ(HTML・CSS・JavaScript)。チャートは TradingView の Lightweight Charts(web/lib/)
     データ      /api/groups       グループの名前
@@ -47,11 +52,13 @@ import logging
 import math
 import secrets
 import socket
+import struct
 import sys
 import tempfile
 import threading
 import time
 from dataclasses import replace
+from datetime import datetime
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -96,6 +103,7 @@ MAX_TEXT = 1000                       # メモの文字数の上限
 THUMBNAIL_MODES = (USER_SINGLE, USER_MULTI)  # サムネイルの表示(一覧 / マルチタイム)
 MAX_FAILURES = 300     # 更新の結果に出す、失敗した銘柄の数の上限
 STOP_WAIT = 90         # 終わるときに、株価の更新が止まるのを待つ秒数の上限
+SLEEP_GAP = 30         # 見回り(ふだんは 0.5 秒ごと)がこの秒数より空いたら、PC がスリープしていたとみなす
 SEARCH_LIMIT = 30      # 検索で返す銘柄の数
 INITIAL_BARS = 120     # 最初に表示する足の本数(gui_chart と同じ)
 RIGHT_MARGIN = 4       # 開いたときの右端の余白(足の本数。gui_chart と同じ)
@@ -512,6 +520,67 @@ class Devices:
             return False
 
 
+# ---- 切断と再開の記録 ----
+
+def _span(seconds: float) -> str:
+    """時間の長さ("45s"・"12m"・"3h 5m")。"""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    hours, minutes = divmod(seconds // 60, 60)
+    return f"{hours}h {minutes}m" if hours else f"{minutes}m"
+
+
+class Connections:
+    """端末との切断・再開と、PC のスリープを、PC の画面とログに 1 行ずつ出す。
+
+    切断は端末ごとに 1 回だけ出し、その端末がまた開いたら Resumed を出す(同時に何本も切れても 1 行)。
+    スリープに入る瞬間は分からないので、戻ったときに、最後に動いていた時刻の Disconnected と一緒に出す。
+    """
+
+    def __init__(self, clock=time.time, show=print):
+        self.clock = clock   # スリープの間も進む時計(time.monotonic は、OS によってはスリープ中に止まる)
+        self.show = show
+        self.lock = threading.Lock()
+        self.last_tick: float | None = None
+        self.seen: set[str] = set()        # 開いたことのある端末
+        self.lost: dict[str, float] = {}   # 切れたままの端末と、切れた時刻
+
+    def _write(self, when: float, text: str) -> None:
+        stamp = f"{datetime.fromtimestamp(when):%m/%d %H:%M:%S}"
+        self.show(f"{stamp}  {text}", flush=True)
+        log.info("%s [%s]", " ".join(text.split()), stamp)
+
+    def tick(self) -> None:
+        """見回り。前回から大きく空いていたら、PC がスリープしていたとみなす。"""
+        with self.lock:
+            now, last = self.clock(), self.last_tick
+            self.last_tick = now
+            if last is None or now - last < SLEEP_GAP:
+                return
+            for address in self.seen:
+                self.lost.setdefault(address, last)
+            self._write(last, "Disconnected  PC went to sleep")
+            self._write(now, f"Resumed       PC woke up (after {_span(now - last)})")
+
+    def disconnected(self, address: str) -> None:
+        """端末との接続が途中で切れた。"""
+        with self.lock:
+            if address in self.lost or not allowed_client(address):
+                return
+            self.lost[address] = now = self.clock()
+            self._write(now, f"Disconnected  {address}")
+
+    def opened(self, address: str) -> None:
+        """端末から問い合わせが来た。"""
+        with self.lock:
+            self.seen.add(address)
+            since = self.lost.pop(address, None)
+            if since is not None:
+                now = self.clock()
+                self._write(now, f"Resumed       {address} (after {_span(now - since)})")
+
+
 # ---- サーバー ----
 
 def allowed_client(address: str) -> bool:
@@ -567,9 +636,16 @@ class Handler(BaseHTTPRequestHandler):
     sys_version = ""
     timeout = 30  # つないだまま何も送ってこない相手を待つ秒数
 
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except ConnectionError:  # 相手が急に切った(PC や端末のスリープ・Wi-Fi の切り替えなど)。サーバーは動き続ける
+            self.server.connections.disconnected(self.client_address[0])
+
     def _refused(self) -> bool:
         """つないではいけない相手なら断って True。"""
         if allowed_client(self.client_address[0]) and allowed_host(self.headers.get("Host")):
+            self.server.connections.opened(self.client_address[0])
             return False
         log.warning("断った接続: %s(Host: %r)", self.client_address[0], self.headers.get("Host"))
         self.close_connection = True
@@ -614,6 +690,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e)}, HTTPStatus.NOT_FOUND)
         except Conflict as e:
             self._json({"error": str(e)}, HTTPStatus.CONFLICT)
+        except ConnectionError:  # 受け取る途中で切れた(handle で記録する)
+            raise
         except Exception:  # noqa: BLE001  ファイルに書けないなど
             log.exception("%s の処理に失敗しました", path)
             self._json({"error": "処理できませんでした。くわしくは PC の logs フォルダのログを見てください。"},
@@ -682,6 +760,15 @@ class Server(ThreadingHTTPServer):
         super().__init__(address, Handler)
         self.devices = devices
         self.updater = Updater()
+        self.connections = Connections()
+
+    def service_actions(self) -> None:  # serve_forever が 0.5 秒ごとに呼ぶ
+        super().service_actions()
+        self.connections.tick()
+
+    def process_request(self, request, client_address) -> None:
+        self.connections.tick()  # スリープから戻った直後の問い合わせでも、先に復帰を記録する
+        super().process_request(request, client_address)
 
 
 def addresses() -> list[str]:
@@ -760,6 +847,60 @@ def _selftest_update() -> None:
          core_update.priority_targets) = real
 
 
+def _selftest_connections() -> None:
+    """切断と再開の記録(時計を差し替えて、出る行を確かめる)。最後に、本物の接続を途中で切る。"""
+    now, lines = [1_000_000.0], []
+    book = Connections(lambda: now[0], lambda text, flush: lines.append(text.split("  ", 1)[1]))
+
+    def after(seconds: float) -> list[str]:
+        now[0] += seconds
+        lines.clear()
+        return lines
+
+    phone = "192.168.1.20"
+    book.tick()
+    book.opened(phone)
+    after(0.5)
+    book.tick()
+    assert lines == []
+    book.disconnected(phone)
+    book.disconnected(phone)       # 同時に何本切れても 1 行
+    book.disconnected("8.8.8.8")   # 断る相手は出さない
+    assert lines == [f"Disconnected  {phone}"]
+    after(20)
+    book.opened(phone)
+    book.opened(phone)
+    assert lines == [f"Resumed       {phone} (after 20s)"]
+    book.tick()
+    after(3 * 3600 + 300)
+    book.tick()
+    book.disconnected(phone)       # スリープで切れた分は、スリープの行にまとめる
+    book.opened(phone)
+    assert lines == ["Disconnected  PC went to sleep", "Resumed       PC woke up (after 3h 5m)",
+                     f"Resumed       {phone} (after 3h 5m)"]
+
+    with tempfile.TemporaryDirectory() as directory:
+        server = Server(("127.0.0.1", 0), Devices(Path(directory) / "web_key.json"))
+    lines, written = [], threading.Event()
+    server.connections.show = lambda text, flush: (lines.append(text), written.set())
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with socket.create_connection(server.server_address) as s:
+            s.sendall(b"GET / HT")
+            time.sleep(0.2)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if sys.platform == "win32" else "ii", 1, 0))
+        # SO_LINGER が 0 秒だと、閉じたときに RST を送る(相手には ConnectionResetError になる)
+        assert written.wait(5) and lines[0].endswith("Disconnected  127.0.0.1"), lines
+        written.clear()
+        with socket.create_connection(server.server_address) as s:
+            s.sendall(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            assert s.recv(100).startswith(b"HTTP/1.0 200")
+        assert written.wait(5) and "Resumed       127.0.0.1" in lines[1], lines
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def _selftest() -> None:
     for address in ("127.0.0.1", "192.168.1.20", "10.0.0.5", "100.101.102.103"):
         assert allowed_client(address), address
@@ -796,6 +937,7 @@ def _selftest() -> None:
             continue
         raise AssertionError(points)
     _selftest_update()
+    _selftest_connections()
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "web_key.json"
         devices = Devices(path)
