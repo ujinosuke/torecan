@@ -11,6 +11,9 @@
     4. 残りの会社指標        東証の株式(ETF・REIT などを除く)と米国の株式(指数を除く)のうち、未取得・古い・
                              失敗した銘柄を、取得日時の古い順に update_limit 銘柄まで(東証・米国あわせて。
                              日時が同じ未取得の銘柄は東証が先。続きは次の更新で)
+    5. オプション価格(JPX)   東証の分が入る段階(jp・all)だけ。JPX の CSV のうち、まだ持っていない日の分を貯める
+                             (core_options.update_options)。取れなくてもデータ更新の失敗には数えないが、
+                             掲載は約 2 か月で消えるので、結果では目立たせる
     refresh_days・update_limit は settings.json の fundamentals_refresh_days・fundamentals_update_limit。
 株価のロック(gather.lock)は最初から最後まで持つ。会社指標は core_fundamentals の fundamentals.lock も持つ
 (コマンドラインの --all が動いていれば、会社指標は取らずに理由を返す)。
@@ -62,6 +65,7 @@ import pandas as pd
 import core_fundamentals
 import core_tcan
 import core_monthly
+import core_options
 from core_asset_value import load_holdings
 from core_fundamentals import FetchResult
 from core_gather import (
@@ -79,6 +83,7 @@ PRICE_REST = "株価(残り)"
 PRIORITY_NAME = "ウォッチリスト・保有銘柄"  # 優先の銘柄だけを更新するときの、画面とログに出す名前
 MONTHLY = "月足(20 年分)"
 FUND_REST = "会社指標(残り)"
+OPTIONS = "オプション価格(JPX)"
 PRIME_PREFIX = "プライム"  # 銘柄一覧の「市場・商品区分」(プライム(内国株式)・プライム(外国株式))
 
 STAGES = {"jp": "日本分", "us": "米国分", "all": "全部"}  # 段階 -> 画面に出す名前
@@ -101,6 +106,7 @@ class UpdateResult:
     fund_planned: tuple[int, int] = (0, 0)                     # 会社指標を取る予定だった銘柄数(優先, 残り)
     fund_remaining: int = 0                                    # 上限を超えて、次の更新に回した銘柄数
     monthly: core_monthly.MonthlyResult = field(default_factory=core_monthly.MonthlyResult)  # 月足の取り直し
+    options: core_options.OptionsResult = field(default_factory=core_options.OptionsResult)  # JPX のオプション価格
     elapsed: float = 0.0
 
 
@@ -217,7 +223,8 @@ def run_update(codes: list[str], on_progress: Callable[[str, int, int], None] | 
     else:
         log.info("%sを開始: 株価 %s 銘柄", name, f"{len(codes):,}")
     try:
-        result = _run_update(codes, on_progress, cancel, on_priority_done, fund_stocks, priority_only)
+        result = _run_update(codes, on_progress, cancel, on_priority_done, fund_stocks, priority_only,
+                             options=stage in ("jp", "all"))
     except GatherBusy as e:
         log.warning("%sは取得せず: %s", name, e)
         raise
@@ -248,12 +255,14 @@ def log_result(name: str, record: dict, result: UpdateResult) -> None:
 def _run_update(codes: list[str], on_progress: Callable[[str, int, int], None] | None = None,
                 cancel: threading.Event | None = None,
                 on_priority_done: Callable[[], None] | None = None,
-                fund_stocks: list[str] | None = None, priority_only: bool = False) -> UpdateResult:
+                fund_stocks: list[str] | None = None, priority_only: bool = False,
+                options: bool = False) -> UpdateResult:
     """株価と会社指標を、優先の銘柄から順に更新する(モジュールの説明の順番)。
 
     on_progress には (段階の名前, 処理済みの数, その段階の数) を渡す。優先の銘柄の株価と会社指標が終わったら
     on_priority_done を呼ぶ。別の画面で株価を更新中なら GatherBusy、中止されたら GatherCancelled を投げる。
     fund_stocks は会社指標の対象の銘柄(省くと東証と米国の株式すべて)。priority_only なら、残りの銘柄は取らない。
+    options なら、最後に JPX のオプション価格も貯める。
     """
     started = time.time()
     settings = load_settings()  # ホームで設定を変えていることがあるので、読み直す
@@ -321,6 +330,10 @@ def _run_update(codes: list[str], on_progress: Callable[[str, int, int], None] |
             result.fund_rest = FetchResult(stopped=result.fund_priority.stopped)
         else:
             result.fund_rest = fundamentals(FUND_REST, fund_rest)
+        if options:
+            result.options = core_options.update_options(on_progress=progress(OPTIONS), cancel=cancel)
+            if result.options.cancelled:
+                raise GatherCancelled()
         result.elapsed = time.time() - started
         return result
     finally:
@@ -380,6 +393,9 @@ def summarize(stage: str, result: UpdateResult, stale: Callable[[str], bool] = i
         # 月足(20 年分)。取れなかった銘柄は、データ更新の失敗・終了コードには数えない
         "monthly_saved": len(result.monthly.saved),
         "monthly_failed": len(result.monthly.failed),
+        # JPX のオプション価格。取れなくても、データ更新の失敗・終了コードには数えない
+        "options_saved": len(result.options.saved),
+        "options_error": result.options.error,
         "stopped": stopped,
         "elapsed": round(result.elapsed, 1),
     }
@@ -424,6 +440,8 @@ def result_text(result: UpdateResult) -> str:
         text += f"\n月足(20 年分): {len(result.monthly.saved):,} 銘柄を取り直し"
         if result.monthly.failed:
             text += f"、取れなかった {len(result.monthly.failed):,}"
+    if options := core_options.describe(len(result.options.saved), result.options.error):
+        text += f"\n{options}"
     return text
 
 
@@ -521,14 +539,16 @@ def describe_record(record: dict) -> str:
             text += f"、取れなかった {record['monthly_failed']:,}(失敗には数えていません)"
     if record.get("prices_stale"):
         text += f"\n  取得できなかった古い銘柄(上場廃止など){record['prices_stale']:,} は失敗に数えていません"
+    if options := core_options.describe(record.get("options_saved", 0), record.get("options_error", "")):
+        text += f"\n  {options}"
     if record.get("stopped"):
         text += f"\n  {record['stopped']}"
     return text
 
 
 def record_is_problem(record: dict) -> bool:
-    """目立たせる結果か(失敗・停止・エラーなど。成功だけ False)。"""
-    return record.get("status") != "ok"
+    """目立たせる結果か(失敗・停止・エラーなど。成功だけ False)。オプション価格を取れなかったときも目立たせる。"""
+    return record.get("status") != "ok" or bool(record.get("options_error"))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -586,6 +606,22 @@ def _self_test_priority_only() -> None:
         assert asked == {"prices": [["6758", "7203"]], "funds": [["6758", "7203"]],
                          "monthly": ["6758", "7203"]}, asked
         assert result.fund_planned == (2, 0) and result.fund_remaining == 0
+        # オプション価格は、東証の分が入る段階だけで貯める。取れなくても更新は成功のままで、結果では目立たせる
+        fetched = core_options.OptionsResult(saved=[date(2026, 12, 30)], error="通信できません")
+        with mock.patch.object(core_options, "update_options", return_value=fetched) as options:
+            run_update(codes, stage="us")
+            assert not options.called
+            record = summarize("jp", run_update(codes, stage="jp"))
+            assert options.call_count == 1 and exit_code_of(record) == EXIT_OK
+            assert record_is_problem({**record, "status": "ok"}) and not record_is_problem({"status": "ok"})
+            assert "オプション価格(JPX): 1 日分を保存" in describe_record({**record, "stage": "jp", "status": "ok"})
+            fetched.cancelled = True
+            try:
+                run_update(codes)
+            except GatherCancelled:
+                pass
+            else:
+                raise AssertionError("中止が伝わっていません")
 
 
 def _self_test() -> None:
