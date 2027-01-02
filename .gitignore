@@ -7,6 +7,8 @@ listed_stocks/*
 stock_database/
 fundamentals_database/
 monthly_database/
+# JPX のオプション価格の CSV(利用条件で再配信が禁じられているので、git に入れない。core_options.py)
+option_database/
 
 # ウォッチリストの保存ファイル(個人ごとの登録内容。git 管理外)
 watchlist.json
